@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sampled, text-aware subtitle synchronization using local Whisper.
+"""CueSync: adaptive subtitle synchronization using sampled Whisper anchors.
 
 The tool transcribes a handful of short audio windows with word timestamps,
 locally aligns the recognized words against the complete subtitle word stream,
@@ -739,7 +739,7 @@ def install_in_place(
 ) -> None:
     """Atomically replace a subtitle, with external backup and rollback."""
     original_mode = subtitle.stat().st_mode & 0o777
-    with tempfile.TemporaryDirectory(prefix="sampled-whisper-install-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="cuesync-install-", dir="/tmp") as directory:
         backup = Path(directory) / subtitle.name
         shutil.copy2(subtitle, backup)
         staging = subtitle.with_name(f".{subtitle.name}.whisper-sync.tmp")
@@ -1208,7 +1208,7 @@ def main() -> int:
     initial_new_samples = len(starts)
     automatic_probes = 0
     pending_starts = starts
-    with tempfile.TemporaryDirectory(prefix="sampled-whisper-sync-", dir="/tmp") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="cuesync-", dir="/tmp") as temp_dir:
         temp_path = Path(temp_dir)
         processed_new = 0
         while pending_starts:

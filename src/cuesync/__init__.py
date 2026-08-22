@@ -1,4 +1,4 @@
-"""Sampled, text-aware subtitle synchronization using local Whisper."""
+"""CueSync: adaptive subtitle synchronization using sampled Whisper anchors."""
 
 from .engine import (
     default_sample_starts,

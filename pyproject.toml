@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sampled-whisper-sync"
+name = "cuesync"
 version = "0.1.0"
-description = "Sampled, text-aware subtitle synchronization using local Whisper"
+description = "Adaptive subtitle synchronization using sampled Whisper anchors"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{name = "Jellyfin maintenance"}]
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-sampled-whisper-sync = "sampled_whisper_sync.engine:main"
+cuesync = "cuesync.engine:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

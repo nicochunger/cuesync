@@ -4,7 +4,7 @@ import json
 import hashlib
 from pathlib import Path
 
-from sampled_whisper_sync import (
+from cuesync import (
     Anchor,
     CueObservation,
     LocalMatch,

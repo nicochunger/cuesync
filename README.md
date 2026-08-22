@@ -1,6 +1,6 @@
-# Sampled Whisper subtitle synchronization
+# CueSync
 
-`sampled-whisper-sync` checks subtitle timing against real dialogue without
+`cuesync` checks subtitle timing against real dialogue without
 transcribing an entire episode.
 
 It extracts five 45-second audio windows by default, transcribes them locally
@@ -57,7 +57,7 @@ environment without downloading replacement dependencies:
 ```bash
 /root/projects/jellyfin/stable-ts-venv/bin/pip install \
   --no-deps --no-build-isolation -e \
-  /root/projects/jellyfin/sampled-whisper-sync
+  /root/projects/jellyfin/cuesync
 ```
 
 ## Usage
@@ -66,11 +66,11 @@ Example:
 
 ```bash
 env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 nice -n 15 \
-  /root/projects/jellyfin/stable-ts-venv/bin/sampled-whisper-sync \
+  /root/projects/jellyfin/stable-ts-venv/bin/cuesync \
   '/path/to/episode.mkv' '/path/to/episode.en.srt' \
   --model-dir /root/projects/jellyfin/stable-ts-models \
-  --report /tmp/episode.whisper-sync.json \
-  --output /tmp/episode.whisper-sync.en.srt
+  --report /tmp/episode.cuesync.json \
+  --output /tmp/episode.cuesync.en.srt
 ```
 
 An output SRT is created only after the confidence gate accepts a global or
@@ -84,11 +84,10 @@ failure, and removes its temporary backup after success.
 
 ## Project layout
 
-- `src/sampled_whisper_sync/engine.py` contains the alignment, timing-model,
+- `src/cuesync/engine.py` contains the alignment, timing-model,
   adaptive-probing, validation, and command orchestration logic.
-- `src/sampled_whisper_sync/models.py` contains the shared domain dataclasses.
-- `src/sampled_whisper_sync/__main__.py` supports
-  `python -m sampled_whisper_sync`.
+- `src/cuesync/models.py` contains the shared domain dataclasses.
+- `src/cuesync/__main__.py` supports `python -m cuesync`.
 - `tests/test_pipeline.py` contains the regression suite.
 
 Run the tests from this repository with:
