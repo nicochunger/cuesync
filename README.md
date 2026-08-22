@@ -75,6 +75,20 @@ CueSync preserves the subtitle's original format. For ASS/SSA it keeps script
 metadata, styles, dialogue fields, and override tags; for WebVTT it keeps
 headers, notes, cue identifiers, and settings. Only cue timing fields change.
 
+### Dialogue-aware alignment
+
+CueSync separates likely spoken dialogue from non-spoken subtitle events before
+matching text to the transcription. It conservatively excludes ASS/SSA styles
+or effects labeled as signs, songs, lyrics, karaoke, typesetting, titles,
+credits, opening, or ending material; equivalent WebVTT classes/settings;
+music-note lyrics; and sound-description-only cues.
+
+Excluded cues are never deleted. They remain unchanged in content and receive
+the same constant, affine, or piecewise timing correction as their surrounding
+region. Only their text is excluded from Whisper matching and semantic edge
+coverage. Terminal output, JSON reports, HTML reviews, and `cuesync inspect`
+show how many cues were used or excluded and, in JSON reports, why.
+
 ### Check compatibility first
 
 Use the read-only preflight command before a long run, particularly when a
@@ -86,8 +100,8 @@ cuesync inspect video.mkv subtitles.ass --audio-language en
 
 It verifies that FFmpeg and ffprobe are available, reads the media duration and
 audio streams, confirms the selected track, parses the subtitle and counts its
-alignable words, and checks whether the chosen device and compute type are
-supported. It makes no changes to either file.
+dialogue cues, excluded cues, and alignable words, and checks whether the chosen
+device and compute type are supported. It makes no changes to either file.
 
 ### Choose the dialogue track
 

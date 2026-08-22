@@ -107,7 +107,16 @@ def parse_vtt_document(path: Path) -> SubtitleDocument:
             text_lines.append(lines[index])
             index += 1
         number = identifier or str(len(cues) + 1)
-        cues.append(Cue(number, start, end, suffix, text_lines))
+        cues.append(
+            Cue(
+                number,
+                start,
+                end,
+                suffix,
+                text_lines,
+                {"identifier": identifier, "settings": suffix.strip()},
+            )
+        )
         records.append(cue_start)
         signatures.append("\0".join([identifier, suffix, *text_lines]))
     if not cues:
@@ -162,6 +171,11 @@ def parse_ass_document(path: Path) -> SubtitleDocument:
             end=_seconds(end_match.groups()),
             suffix="",
             lines=[raw_fields[text_index]],
+            metadata={
+                field_name: raw_fields[field_index]
+                for field_index, field_name in enumerate(fields)
+                if field_name not in {"start", "end", "text"}
+            },
         )
         cues.append(cue)
         records.append((line_index, prefix + ":" + leading, raw_fields, start_index, end_index))

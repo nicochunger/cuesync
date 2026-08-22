@@ -11,6 +11,9 @@ from cuesync import (
     AudioStream,
     Anchor,
     CueObservation,
+    cue_alignment_exclusion_reason,
+    dialogue_cue_indices,
+    edge_cues_are_covered,
     LocalMatch,
     PiecewiseModel,
     PiecewiseSegment,
@@ -34,6 +37,8 @@ from cuesync.engine import (
     choose_audio_stream,
     find_batch_pairs,
     render_review_html,
+    render_document,
+    subtitle_word_stream,
     validate_candidate_text,
 )
 from cuesync.subtitles import parse_subtitle, render_subtitle
@@ -246,6 +251,35 @@ class SubtitleFormatTests(unittest.TestCase):
             )
             self.assertEqual(parse_subtitle(path).format, "ass")
 
+    def test_ass_sign_style_is_preserved_but_excluded_from_alignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.ass"
+            path.write_text(
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Signs,,0,0,0,,SHOP OPEN\n"
+                "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Hello there\n",
+                encoding="utf-8",
+            )
+            document = parse_subtitle(path)
+        self.assertEqual(dialogue_cue_indices(document.cues), [1])
+        self.assertIn("non-dialogue style", cue_alignment_exclusion_reason(document.cues[0]))
+        self.assertEqual([word.token for word in subtitle_word_stream(document.cues)], ["hello", "there"])
+        model = fit_timing_model([anchor(100, 1.0), anchor(300, 1.0), anchor(500, 1.0)])
+        rendered = render_document(document, model)
+        self.assertIn("0:00:02.00,0:00:03.00,Signs", rendered)
+        self.assertIn("0:00:04.00,0:00:05.00,Default", rendered)
+
+    def test_music_note_lyrics_are_excluded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.srt"
+            path.write_text(
+                "1\n00:00:01,000 --> 00:00:02,000\n♪ Singing tonight ♪\n\n"
+                "2\n00:00:03,000 --> 00:00:04,000\nSpoken dialogue\n",
+                encoding="utf-8",
+            )
+            document = parse_subtitle(path)
+        self.assertEqual(dialogue_cue_indices(document.cues), [1])
+
 
 class PreflightTests(unittest.TestCase):
     def test_missing_media_is_reported_without_touching_files(self):
@@ -457,6 +491,22 @@ class SamplingTests(unittest.TestCase):
             sampling_is_dense_enough(
                 samples, duration=430, max_gap=160, cue_count=60
             )
+        )
+
+    def test_semantic_edges_ignore_non_dialogue_cues(self):
+        samples = [
+            observed_anchor(0, 0.0, 5, 10),
+            observed_anchor(200, 0.0, 45, 10),
+        ]
+        eligible = list(range(5, 55))
+        self.assertEqual(
+            edge_cues_are_covered(
+                samples,
+                cue_count=60,
+                tolerance=0,
+                eligible_cue_indices=eligible,
+            ),
+            (True, True),
         )
 
     def test_missing_opening_match_walks_forward(self):

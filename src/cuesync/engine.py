@@ -55,6 +55,11 @@ SOUND_PAREN_RE = re.compile(
     r"door|phone|ring|groan|sniff|cry|clears? throat)[^)]*\)",
     re.IGNORECASE,
 )
+NON_DIALOGUE_LABEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:signs?|songs?|lyrics?|karaoke|typeset(?:ting)?|"
+    r"on.?screen|titles?|credits?|opening|ending|op|ed)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
 LANGUAGE_ALIASES = {
     "eng": "en", "deu": "de", "ger": "de", "fra": "fr", "fre": "fr",
     "spa": "es", "ita": "it", "por": "pt", "nld": "nl", "dut": "nl",
@@ -63,6 +68,7 @@ LANGUAGE_ALIASES = {
     "nor": "no", "dan": "da", "fin": "fi", "ces": "cs", "cze": "cs",
     "hun": "hu", "ron": "ro", "rum": "ro", "ukr": "uk", "heb": "he",
 }
+REPORT_SCHEMA_VERSION = 2
 
 
 def parse_time(parts: Sequence[str]) -> float:
@@ -101,9 +107,48 @@ def normalize_tokens(text: str) -> list[str]:
     return WORD_RE.findall(text)
 
 
+def cue_alignment_exclusion_reason(cue: Cue) -> str | None:
+    """Conservatively identify cues that are unlikely to represent speech."""
+    style = cue.metadata.get("style", "")
+    effect = cue.metadata.get("effect", "")
+    settings = cue.metadata.get("settings", "")
+    if NON_DIALOGUE_LABEL_RE.search(style):
+        return f"non-dialogue style: {style}"
+    if NON_DIALOGUE_LABEL_RE.search(effect):
+        return f"non-dialogue effect: {effect}"
+    if NON_DIALOGUE_LABEL_RE.search(settings):
+        return f"non-dialogue WebVTT setting: {settings}"
+    raw_text = " ".join(cue.lines).strip()
+    class_labels = " ".join(re.findall(r"<c\.([^>]+)>", raw_text, re.IGNORECASE))
+    if NON_DIALOGUE_LABEL_RE.search(class_labels):
+        return f"non-dialogue WebVTT class: {class_labels}"
+    if any(symbol in raw_text for symbol in ("♪", "♫", "♬", "♩")):
+        return "music-note lyric cue"
+    if (
+        len(raw_text) >= 2
+        and raw_text[0] in "(["
+        and raw_text[-1] in ")]"
+        and not normalize_tokens(clean_caption_text(cue.lines))
+    ):
+        return "sound-description-only cue"
+    if not normalize_tokens(clean_caption_text(cue.lines)):
+        return "no alignable spoken words"
+    return None
+
+
+def dialogue_cue_indices(cues: Sequence[Cue]) -> list[int]:
+    return [
+        index
+        for index, cue in enumerate(cues)
+        if cue_alignment_exclusion_reason(cue) is None
+    ]
+
+
 def subtitle_word_stream(cues: Sequence[Cue]) -> list[SubtitleWord]:
     words: list[SubtitleWord] = []
     for cue_index, cue in enumerate(cues):
+        if cue_alignment_exclusion_reason(cue) is not None:
+            continue
         tokens = normalize_tokens(clean_caption_text(cue.lines))
         count = len(tokens)
         for position, token in enumerate(tokens):
@@ -996,15 +1041,18 @@ def report_payload(
     discontinuity_threshold: float,
     sampling_dense: bool,
     cue_count: int,
+    eligible_cue_indices: Sequence[int],
+    exclusion_counts: dict[str, int],
 ) -> dict:
     discontinuities = find_discontinuities(
         anchors, window, duration, discontinuity_threshold
     )
     start_edge_covered, end_edge_covered = edge_cues_are_covered(
-        anchors, cue_count
+        anchors, cue_count, eligible_cue_indices=eligible_cue_indices
     )
     covered_indices = _covered_cue_indices(anchors)
     return {
+        "report_schema_version": REPORT_SCHEMA_VERSION,
         "media": str(media),
         "subtitle": str(subtitle),
         "subtitle_sha256": hashlib.sha256(subtitle.read_bytes()).hexdigest(),
@@ -1021,6 +1069,12 @@ def report_payload(
         "timing_model": asdict(timing_model),
         "piecewise_model": asdict(piecewise_model),
         "sampling_dense_enough": sampling_dense,
+        "dialogue_filter": {
+            "total_cues": cue_count,
+            "alignment_eligible_cues": len(eligible_cue_indices),
+            "excluded_cues": cue_count - len(eligible_cue_indices),
+            "exclusion_reasons": exclusion_counts,
+        },
         "semantic_edge_coverage": {
             "start": start_edge_covered,
             "end": end_edge_covered,
@@ -1041,6 +1095,7 @@ def render_review_html(payload: dict, candidate_kind: str | None) -> str:
     timing = payload["timing_model"]
     piecewise = payload["piecewise_model"]
     coverage = payload["semantic_edge_coverage"]
+    dialogue_filter = payload.get("dialogue_filter", {})
     status = "Accepted" if candidate_kind else "Rejected"
     stream = payload["audio_stream"]
     stream_label = (
@@ -1081,7 +1136,7 @@ th{{background:#f6f8fa}} td:last-child{{max-width:36rem;white-space:pre-wrap}} c
 <p class="{'accepted' if candidate_kind else 'rejected'}"><strong>{status}</strong>{f' — {escaped(candidate_kind)} correction written' if candidate_kind else ' — no subtitle was written'}</p>
 <p><code>{escaped(payload['media'])}</code><br><code>{escaped(payload['subtitle'])}</code><br>{escaped(stream_label)}</p>
 <h2>Confidence</h2>
-<ul><li>{accepted}/{len(anchors)} probes accepted</li><li>Temporal coverage: {'yes' if payload['sampling_dense_enough'] else 'no'}</li><li>First cues: {'yes' if coverage['start'] else 'no'}; last cues: {'yes' if coverage['end'] else 'no'}</li><li>Global model: {escaped(timing['kind'])}, safe={timing['safe']}, max residual {timing['max_residual']:.3f}s</li><li>Piecewise model: safe={piecewise['safe']}, {len(piecewise['segments'])} segment(s), boundary gap {piecewise['max_boundary_gap_cues']} cue(s)</li></ul>
+<ul><li>{accepted}/{len(anchors)} probes accepted</li><li>Dialogue cues used for alignment: {dialogue_filter.get('alignment_eligible_cues', 'unknown')}; excluded: {dialogue_filter.get('excluded_cues', 'unknown')}</li><li>Temporal coverage: {'yes' if payload['sampling_dense_enough'] else 'no'}</li><li>First dialogue cues: {'yes' if coverage['start'] else 'no'}; last dialogue cues: {'yes' if coverage['end'] else 'no'}</li><li>Global model: {escaped(timing['kind'])}, safe={timing['safe']}, max residual {timing['max_residual']:.3f}s</li><li>Piecewise model: safe={piecewise['safe']}, {len(piecewise['segments'])} segment(s), boundary gap {piecewise['max_boundary_gap_cues']} cue(s)</li></ul>
 <h2>Piecewise corrections</h2><table><thead><tr><th>Cues</th><th>Offset</th><th>Scale</th><th>Observations</th><th>P90 residual</th></tr></thead><tbody>{segment_rows}</tbody></table>
 <h2>Probes</h2><table><thead><tr><th>Audio window</th><th>Matched cues</th><th>Offset</th><th>Exact words</th><th>Coverage</th><th>Status</th><th>Transcript</th></tr></thead><tbody>{anchor_rows}</tbody></table>
 </body></html>"""
@@ -1104,6 +1159,10 @@ def reusable_anchors(report: Path, media: Path, subtitle: Path) -> tuple[list[An
     current_hash = hashlib.sha256(subtitle.read_bytes()).hexdigest()
     if recorded_hash != current_hash:
         raise ValueError("Subtitle changed since the reused report was created")
+    if payload.get("report_schema_version") != REPORT_SCHEMA_VERSION:
+        raise ValueError(
+            "Reused report uses an incompatible alignment schema; run without --reuse-report"
+        )
     anchors: list[Anchor] = []
     for raw_anchor in payload.get("anchors", []):
         raw_anchor = dict(raw_anchor)
@@ -1127,13 +1186,23 @@ def _covered_cue_indices(anchors: Sequence[Anchor]) -> list[int]:
 
 
 def edge_cues_are_covered(
-    anchors: Sequence[Anchor], cue_count: int, tolerance: int = 5
+    anchors: Sequence[Anchor],
+    cue_count: int,
+    tolerance: int = 5,
+    eligible_cue_indices: Sequence[int] | None = None,
 ) -> tuple[bool, bool]:
-    """Report whether trustworthy matches reach both semantic SRT edges."""
+    """Report whether matches reach both edges of the spoken-dialogue cues."""
     indices = _covered_cue_indices(anchors)
-    if not indices or cue_count <= 0:
+    eligible = (
+        list(eligible_cue_indices)
+        if eligible_cue_indices is not None
+        else list(range(cue_count))
+    )
+    if not indices or not eligible:
         return False, False
-    return indices[0] <= tolerance, indices[-1] >= cue_count - 1 - tolerance
+    start_target = eligible[min(tolerance, len(eligible) - 1)]
+    end_target = eligible[max(0, len(eligible) - 1 - tolerance)]
+    return indices[0] <= start_target, indices[-1] >= end_target
 
 
 def sampling_is_dense_enough(
@@ -1142,6 +1211,7 @@ def sampling_is_dense_enough(
     max_gap: float,
     cue_count: int | None = None,
     edge_cue_tolerance: int = 5,
+    eligible_cue_indices: Sequence[int] | None = None,
 ) -> bool:
     trustworthy = [anchor for anchor in anchors if anchor.accepted]
     if not trustworthy:
@@ -1156,7 +1226,10 @@ def sampling_is_dense_enough(
     if cue_count is not None:
         return all(
             edge_cues_are_covered(
-                anchors, cue_count, tolerance=edge_cue_tolerance
+                anchors,
+                cue_count,
+                tolerance=edge_cue_tolerance,
+                eligible_cue_indices=eligible_cue_indices,
             )
         )
     return True
@@ -1171,6 +1244,7 @@ def propose_auto_probes(
     offset_jump: float = 0.35,
     cue_count: int | None = None,
     edge_cue_tolerance: int = 5,
+    eligible_cue_indices: Sequence[int] | None = None,
 ) -> list[float]:
     """Prioritize suspected timing cuts, then fill the largest audio gaps."""
     if not anchors:
@@ -1187,7 +1261,10 @@ def propose_auto_probes(
     # subtitle match. Walk inward until the first/last SRT cues are observed.
     if cue_count is not None:
         start_covered, end_covered = edge_cues_are_covered(
-            anchors, cue_count, tolerance=edge_cue_tolerance
+            anchors,
+            cue_count,
+            tolerance=edge_cue_tolerance,
+            eligible_cue_indices=eligible_cue_indices,
         )
         inward_step = max(1.0, window * 0.8)
 
@@ -1394,6 +1471,17 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
 
     document = parse_subtitle(args.subtitle)
     cues = document.cues
+    eligible_cues = dialogue_cue_indices(cues)
+    exclusion_counts: dict[str, int] = {}
+    for cue in cues:
+        reason = cue_alignment_exclusion_reason(cue)
+        if reason:
+            exclusion_counts[reason] = exclusion_counts.get(reason, 0) + 1
+    print(
+        f"Dialogue filter: {len(eligible_cues)}/{len(cues)} cues eligible for alignment; "
+        f"{len(cues) - len(eligible_cues)} excluded.",
+        flush=True,
+    )
     subtitle_words = subtitle_word_stream(cues)
     subtitle_tokens = [word.token for word in subtitle_words]
     duration, selected_audio = probe_media(
@@ -1419,7 +1507,11 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
         )
         cached_piecewise_model = fit_piecewise_model(anchors, len(cues))
         cached_dense = sampling_is_dense_enough(
-            anchors, duration, args.max_sample_gap, len(cues)
+            anchors,
+            duration,
+            args.max_sample_gap,
+            len(cues),
+            eligible_cue_indices=eligible_cues,
         )
         if not cached_dense or not (
             cached_timing_model.safe or cached_piecewise_model.safe
@@ -1430,6 +1522,7 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
                 args.window,
                 args.max_sample_gap,
                 cue_count=len(cues),
+                eligible_cue_indices=eligible_cues,
             )[:2]
     if not starts and not anchors:
         starts = default_sample_starts(duration, args.window, args.samples)
@@ -1503,7 +1596,11 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
             )
             piecewise_model = fit_piecewise_model(anchors, len(cues))
             dense = sampling_is_dense_enough(
-                anchors, duration, args.max_sample_gap, len(cues)
+                anchors,
+                duration,
+                args.max_sample_gap,
+                len(cues),
+                eligible_cue_indices=eligible_cues,
             )
             if dense and (timing_model.safe or piecewise_model.safe):
                 break
@@ -1516,6 +1613,7 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
                 args.window,
                 args.max_sample_gap,
                 cue_count=len(cues),
+                eligible_cue_indices=eligible_cues,
             )
             pending_starts = proposals[: min(2, remaining)]
             automatic_probes += len(pending_starts)
@@ -1531,7 +1629,11 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
     timing_model = fit_timing_model(anchors, residual_limit=args.residual_limit)
     piecewise_model = fit_piecewise_model(anchors, len(cues))
     dense = sampling_is_dense_enough(
-        anchors, duration, args.max_sample_gap, len(cues)
+        anchors,
+        duration,
+        args.max_sample_gap,
+        len(cues),
+        eligible_cue_indices=eligible_cues,
     )
 
     candidate_text: str | None = None
@@ -1567,6 +1669,8 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
         args.discontinuity_threshold,
         dense,
         len(cues),
+        eligible_cues,
+        exclusion_counts,
     )
     if args.report:
         args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -1585,7 +1689,7 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
     if args.review:
         print(f"Review: {args.review}", flush=True)
     start_edge_covered, end_edge_covered = edge_cues_are_covered(
-        anchors, len(cues)
+        anchors, len(cues), eligible_cue_indices=eligible_cues
     )
     temporal_coverage = sampling_is_dense_enough(
         anchors, duration, args.max_sample_gap
@@ -1814,8 +1918,11 @@ def preflight(
             try:
                 document = parse_subtitle(subtitle)
                 words = subtitle_word_stream(document.cues)
+                eligible = dialogue_cue_indices(document.cues)
+                excluded = len(document.cues) - len(eligible)
                 messages.append(
                     f"OK   {document.format.upper()} subtitle: {len(document.cues)} cues, "
+                    f"{len(eligible)} dialogue cues, {excluded} excluded cues, "
                     f"{len(words)} alignable words"
                 )
             except (UnicodeDecodeError, ValueError) as error:

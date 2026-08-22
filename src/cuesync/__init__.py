@@ -2,7 +2,9 @@
 
 from .engine import (
     choose_audio_stream,
+    cue_alignment_exclusion_reason,
     default_sample_starts,
+    dialogue_cue_indices,
     edge_cues_are_covered,
     find_discontinuities,
     find_batch_pairs,
@@ -38,6 +40,7 @@ __all__ = [
     "Anchor",
     "AudioStream",
     "choose_audio_stream",
+    "cue_alignment_exclusion_reason",
     "Cue",
     "CueObservation",
     "Discontinuity",
@@ -48,6 +51,7 @@ __all__ = [
     "TimingModel",
     "TranscriptWord",
     "default_sample_starts",
+    "dialogue_cue_indices",
     "edge_cues_are_covered",
     "find_discontinuities",
     "find_batch_pairs",
