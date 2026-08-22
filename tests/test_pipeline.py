@@ -2,6 +2,7 @@ import tempfile
 import unittest
 import json
 import hashlib
+from types import SimpleNamespace
 from pathlib import Path
 
 from cuesync import (
@@ -25,6 +26,7 @@ from cuesync import (
     reusable_anchors,
     sampling_is_dense_enough,
 )
+from cuesync.transcription import canonicalize_faster_segments
 
 
 def anchor(position: float, offset: float, accepted: bool = True) -> Anchor:
@@ -71,6 +73,29 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(
             normalize_tokens("It’s déjà-vu, Manny!"),
             ["it's", "deja", "vu", "manny"],
+        )
+
+    def test_canonicalizes_faster_whisper_words(self):
+        segments = [
+            SimpleNamespace(
+                text=" Hello there.",
+                start=0.25,
+                end=1.5,
+                words=[
+                    SimpleNamespace(
+                        word=" Hello", start=0.25, end=0.7, probability=0.9
+                    ),
+                    SimpleNamespace(
+                        word=" there.", start=0.7, end=1.5, probability=0.8
+                    ),
+                ],
+            )
+        ]
+        result = canonicalize_faster_segments(segments)
+        self.assertEqual(result["text"], "Hello there.")
+        self.assertEqual(result["segments"][0]["words"][1]["word"], " there.")
+        self.assertAlmostEqual(
+            result["segments"][0]["words"][0]["probability"], 0.9
         )
 
 

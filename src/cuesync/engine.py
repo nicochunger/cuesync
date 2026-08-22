@@ -38,6 +38,7 @@ from .models import (
     TimingModel,
     TranscriptWord,
 )
+from .transcription import load_transcriber
 
 
 TIMING_RE = re.compile(
@@ -878,6 +879,8 @@ def report_payload(
     subtitle: Path,
     duration: float,
     model_name: str,
+    transcription_backend: str,
+    compute_type: str,
     window: float,
     lead_seconds: float,
     anchors: Sequence[Anchor],
@@ -900,6 +903,8 @@ def report_payload(
         "subtitle_sha256": hashlib.sha256(subtitle.read_bytes()).hexdigest(),
         "duration": duration,
         "whisper_model": model_name,
+        "transcription_backend": transcription_backend,
+        "compute_type": compute_type,
         "sample_window_seconds": window,
         "subtitle_lead_seconds": lead_seconds,
         "anchors": [asdict(anchor) for anchor in anchors],
@@ -1118,6 +1123,17 @@ def main() -> int:
     )
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--model", default="base.en")
+    parser.add_argument(
+        "--backend",
+        choices=("openai-whisper", "faster-whisper"),
+        default="openai-whisper",
+        help="speech transcription runtime (default: openai-whisper)",
+    )
+    parser.add_argument(
+        "--compute-type",
+        default="int8",
+        help="faster-whisper CPU compute type (default: int8)",
+    )
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--window", type=float, default=45.0)
     parser.add_argument("--samples", type=int, default=5)
@@ -1189,18 +1205,22 @@ def main() -> int:
     existing_starts = {round(anchor.sample_start, 3) for anchor in anchors}
     starts = [start for start in starts if start not in existing_starts]
 
-    model = None
+    transcriber = None
     if starts:
-        import torch
-        import whisper
-
-        torch.set_num_threads(args.threads)
-        torch.backends.nnpack.set_flags(False)
-        print(f"Loading Whisper {args.model} on CPU...", flush=True)
-        model = whisper.load_model(
+        effective_compute_type = (
+            "float32" if args.backend == "openai-whisper" else args.compute_type
+        )
+        print(
+            f"Loading {args.model} via {args.backend} on CPU "
+            f"({effective_compute_type})...",
+            flush=True,
+        )
+        transcriber = load_transcriber(
+            args.backend,
             args.model,
-            device="cpu",
-            download_root=str(args.model_dir),
+            args.model_dir,
+            args.threads,
+            args.compute_type,
         )
     elif anchors:
         print("No new probes needed; using all reusable anchors.", flush=True)
@@ -1224,17 +1244,7 @@ def main() -> int:
                     flush=True,
                 )
                 extract_audio_window(args.media, audio_path, start, end - start, channel_layout)
-                result = model.transcribe(
-                    str(audio_path),
-                    language="en",
-                    task="transcribe",
-                    word_timestamps=True,
-                    fp16=False,
-                    verbose=False,
-                    temperature=0,
-                    beam_size=5,
-                    condition_on_previous_text=False,
-                )
+                result = transcriber.transcribe(audio_path)
                 transcribed_words = whisper_words(result, start)
                 match = local_align(
                     [word.token for word in transcribed_words], subtitle_tokens
@@ -1313,6 +1323,8 @@ def main() -> int:
         args.subtitle,
         duration,
         args.model,
+        args.backend,
+        "float32" if args.backend == "openai-whisper" else args.compute_type,
         args.window,
         args.lead_ms / 1000,
         anchors,

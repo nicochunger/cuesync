@@ -3,6 +3,15 @@
 `cuesync` checks subtitle timing against real dialogue without
 transcribing an entire episode.
 
+The default backend is OpenAI Whisper. The optional faster-whisper backend
+uses the same model family through CTranslate2 and defaults to INT8 on CPU:
+
+```bash
+cuesync ... --backend faster-whisper --compute-type int8
+```
+
+See [BENCHMARKS.md](BENCHMARKS.md) for the first full-episode CPU comparison.
+
 It extracts five 45-second audio windows by default, transcribes them locally
 with Whisper word timestamps, normalizes the transcript and subtitle words,
 and uses Smith-Waterman local sequence alignment to find each transcript inside
