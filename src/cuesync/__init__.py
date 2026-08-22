@@ -1,8 +1,11 @@
 """CueSync: adaptive subtitle synchronization using sampled Whisper anchors."""
 
 from .engine import (
+    adjust_probe_to_speech,
+    adjust_probes_to_speech,
     choose_audio_stream,
     cue_alignment_exclusion_reason,
+    detect_speech_intervals,
     default_sample_starts,
     dialogue_cue_indices,
     edge_cues_are_covered,
@@ -31,6 +34,7 @@ from .models import (
     LocalMatch,
     PiecewiseModel,
     PiecewiseSegment,
+    SpeechInterval,
     SubtitleWord,
     TimingModel,
     TranscriptWord,
@@ -38,15 +42,19 @@ from .models import (
 
 __all__ = [
     "Anchor",
+    "adjust_probe_to_speech",
+    "adjust_probes_to_speech",
     "AudioStream",
     "choose_audio_stream",
     "cue_alignment_exclusion_reason",
+    "detect_speech_intervals",
     "Cue",
     "CueObservation",
     "Discontinuity",
     "LocalMatch",
     "PiecewiseModel",
     "PiecewiseSegment",
+    "SpeechInterval",
     "SubtitleWord",
     "TimingModel",
     "TranscriptWord",

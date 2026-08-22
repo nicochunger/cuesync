@@ -28,6 +28,12 @@ class AudioStream:
     is_default: bool
 
 
+@dataclass(frozen=True)
+class SpeechInterval:
+    start: float
+    end: float
+
+
 @dataclass
 class SubtitleDocument:
     """A subtitle format plus the data needed to preserve its non-timing text."""

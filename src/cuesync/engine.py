@@ -21,6 +21,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from dataclasses import asdict
 from functools import lru_cache
@@ -36,6 +37,7 @@ from .models import (
     LocalMatch,
     PiecewiseModel,
     PiecewiseSegment,
+    SpeechInterval,
     SubtitleWord,
     SubtitleDocument,
     TimingModel,
@@ -986,6 +988,136 @@ def extract_audio_window(
     subprocess.run(command, check=True)
 
 
+def detect_speech_intervals(
+    media: Path,
+    stream: AudioStream,
+    threshold: float = 0.5,
+    duration: float | None = None,
+    sample_rate: int = 16000,
+    chunk_seconds: float = 1800.0,
+) -> list[SpeechInterval]:
+    """Map speech with bounded-memory chunks using faster-whisper's Silero VAD."""
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    import numpy as np
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    if duration is None:
+        duration, _ = audio_streams(media)
+    has_center = any(
+        marker in stream.channel_layout
+        for marker in ("3.0", "4.0", "5.1", "6.1", "7.1")
+    )
+    intervals: list[SpeechInterval] = []
+    offset = 0.0
+    while offset < duration:
+        length = min(chunk_seconds, duration - offset)
+        command = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{offset:.3f}", "-i", str(media), "-t", f"{length:.3f}",
+            "-map", f"0:a:{stream.ordinal}",
+        ]
+        if has_center:
+            command.extend(["-af", "pan=mono|c0=FC"])
+        else:
+            command.extend(["-ac", "1"])
+        command.extend(
+            ["-ar", str(sample_rate), "-c:a", "pcm_f32le", "-f", "f32le", "-"]
+        )
+        result = subprocess.run(command, check=True, capture_output=True)
+        audio = np.frombuffer(result.stdout, dtype=np.float32)
+        if not len(audio):
+            raise ValueError(f"selected audio stream decoded no samples at {offset:.1f}s")
+        chunks = get_speech_timestamps(
+            audio,
+            VadOptions(
+                threshold=threshold,
+                min_speech_duration_ms=250,
+                min_silence_duration_ms=500,
+                speech_pad_ms=200,
+            ),
+            sampling_rate=sample_rate,
+        )
+        intervals.extend(
+            SpeechInterval(
+                offset + chunk["start"] / sample_rate,
+                offset + chunk["end"] / sample_rate,
+            )
+            for chunk in chunks
+        )
+        offset += length
+    return intervals
+
+
+def speech_seconds_in_window(
+    intervals: Sequence[SpeechInterval], start: float, end: float
+) -> float:
+    return sum(
+        max(0.0, min(end, interval.end) - max(start, interval.start))
+        for interval in intervals
+        if interval.end > start and interval.start < end
+    )
+
+
+def adjust_probe_to_speech(
+    target_start: float,
+    intervals: Sequence[SpeechInterval],
+    duration: float,
+    window: float,
+    search_radius: float | None = None,
+) -> float:
+    """Move a target window locally toward speech without changing its region."""
+    limit = max(0.0, duration - window)
+    target = max(0.0, min(target_start, limit))
+    radius = search_radius if search_radius is not None else window
+    lower = max(0.0, target - radius)
+    upper = min(limit, target + radius)
+    candidates = {target, lower, upper}
+    for interval in intervals:
+        if interval.end < lower or interval.start > upper + window:
+            continue
+        candidates.add(max(lower, min(interval.start - window * 0.15, upper)))
+        midpoint_start = (interval.start + interval.end - window) / 2
+        candidates.add(max(lower, min(midpoint_start, upper)))
+    scored = [
+        (
+            speech_seconds_in_window(intervals, start, start + window),
+            -abs(start - target) / max(window, 0.001),
+            -start,
+            start,
+        )
+        for start in candidates
+    ]
+    return round(max(scored)[-1], 3) if scored else round(target, 3)
+
+
+def adjust_probes_to_speech(
+    starts: Sequence[float],
+    intervals: Sequence[SpeechInterval],
+    duration: float,
+    window: float,
+    search_radius: float | None = None,
+    preserve_media_edges: bool = False,
+) -> list[float]:
+    limit = max(0.0, duration - window)
+    return sorted(
+        {
+            (
+                round(max(0.0, min(start, limit)), 3)
+                if preserve_media_edges
+                and (abs(start) < 0.001 or abs(start - limit) < 0.001)
+                else adjust_probe_to_speech(
+                    start,
+                    intervals,
+                    duration,
+                    window,
+                    search_radius=search_radius,
+                )
+            )
+            for start in starts
+        }
+    )
+
+
 def whisper_words(result: dict, absolute_start: float) -> list[TranscriptWord]:
     words: list[TranscriptWord] = []
     for segment in result.get("segments", []):
@@ -1043,6 +1175,7 @@ def report_payload(
     cue_count: int,
     eligible_cue_indices: Sequence[int],
     exclusion_counts: dict[str, int],
+    vad_summary: dict[str, object],
 ) -> dict:
     discontinuities = find_discontinuities(
         anchors, window, duration, discontinuity_threshold
@@ -1075,6 +1208,7 @@ def report_payload(
             "excluded_cues": cue_count - len(eligible_cue_indices),
             "exclusion_reasons": exclusion_counts,
         },
+        "voice_activity": vad_summary,
         "semantic_edge_coverage": {
             "start": start_edge_covered,
             "end": end_edge_covered,
@@ -1096,6 +1230,7 @@ def render_review_html(payload: dict, candidate_kind: str | None) -> str:
     piecewise = payload["piecewise_model"]
     coverage = payload["semantic_edge_coverage"]
     dialogue_filter = payload.get("dialogue_filter", {})
+    voice_activity = payload.get("voice_activity", {})
     status = "Accepted" if candidate_kind else "Rejected"
     stream = payload["audio_stream"]
     stream_label = (
@@ -1136,7 +1271,7 @@ th{{background:#f6f8fa}} td:last-child{{max-width:36rem;white-space:pre-wrap}} c
 <p class="{'accepted' if candidate_kind else 'rejected'}"><strong>{status}</strong>{f' — {escaped(candidate_kind)} correction written' if candidate_kind else ' — no subtitle was written'}</p>
 <p><code>{escaped(payload['media'])}</code><br><code>{escaped(payload['subtitle'])}</code><br>{escaped(stream_label)}</p>
 <h2>Confidence</h2>
-<ul><li>{accepted}/{len(anchors)} probes accepted</li><li>Dialogue cues used for alignment: {dialogue_filter.get('alignment_eligible_cues', 'unknown')}; excluded: {dialogue_filter.get('excluded_cues', 'unknown')}</li><li>Temporal coverage: {'yes' if payload['sampling_dense_enough'] else 'no'}</li><li>First dialogue cues: {'yes' if coverage['start'] else 'no'}; last dialogue cues: {'yes' if coverage['end'] else 'no'}</li><li>Global model: {escaped(timing['kind'])}, safe={timing['safe']}, max residual {timing['max_residual']:.3f}s</li><li>Piecewise model: safe={piecewise['safe']}, {len(piecewise['segments'])} segment(s), boundary gap {piecewise['max_boundary_gap_cues']} cue(s)</li></ul>
+<ul><li>{accepted}/{len(anchors)} probes accepted</li><li>Dialogue cues used for alignment: {dialogue_filter.get('alignment_eligible_cues', 'unknown')}; excluded: {dialogue_filter.get('excluded_cues', 'unknown')}</li><li>Voice activity: {escaped(voice_activity.get('status', 'not recorded'))}; {voice_activity.get('interval_count', 0)} speech interval(s)</li><li>Temporal coverage: {'yes' if payload['sampling_dense_enough'] else 'no'}</li><li>First dialogue cues: {'yes' if coverage['start'] else 'no'}; last dialogue cues: {'yes' if coverage['end'] else 'no'}</li><li>Global model: {escaped(timing['kind'])}, safe={timing['safe']}, max residual {timing['max_residual']:.3f}s</li><li>Piecewise model: safe={piecewise['safe']}, {len(piecewise['segments'])} segment(s), boundary gap {piecewise['max_boundary_gap_cues']} cue(s)</li></ul>
 <h2>Piecewise corrections</h2><table><thead><tr><th>Cues</th><th>Offset</th><th>Scale</th><th>Observations</th><th>P90 residual</th></tr></thead><tbody>{segment_rows}</tbody></table>
 <h2>Probes</h2><table><thead><tr><th>Audio window</th><th>Matched cues</th><th>Offset</th><th>Exact words</th><th>Coverage</th><th>Status</th><th>Transcript</th></tr></thead><tbody>{anchor_rows}</tbody></table>
 </body></html>"""
@@ -1406,6 +1541,17 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--window", type=float, default=45.0)
     parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument(
+        "--no-vad",
+        action="store_true",
+        help="disable voice-activity-aware probe placement",
+    )
+    parser.add_argument(
+        "--vad-threshold",
+        type=float,
+        default=0.5,
+        help="Silero speech probability threshold (default: 0.5)",
+    )
     parser.add_argument("--sample-at", action="append", default=[], help="explicit window start seconds; comma-separated or repeated")
     parser.add_argument(
         "--reuse-report",
@@ -1442,6 +1588,8 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
         parser.error(f"media file does not exist: {args.media}")
     if not args.subtitle.is_file():
         parser.error(f"subtitle file does not exist: {args.subtitle}")
+    if not 0.0 < args.vad_threshold < 1.0:
+        parser.error("--vad-threshold must be between 0 and 1")
     language = None if args.language.lower() == "auto" else args.language
 
     media_path = args.media.resolve()
@@ -1527,6 +1675,65 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
     if not starts and not anchors:
         starts = default_sample_starts(duration, args.window, args.samples)
     starts = sorted(set(round(max(0.0, min(start, duration - args.window)), 3) for start in starts))
+    speech_intervals: list[SpeechInterval] = []
+    vad_summary: dict[str, object] = {
+        "enabled": not args.no_vad,
+        "status": "disabled" if args.no_vad else "not needed",
+        "interval_count": 0,
+        "speech_seconds": 0.0,
+        "analysis_seconds": 0.0,
+    }
+    if starts and not args.no_vad:
+        vad_started = time.monotonic()
+        try:
+            speech_intervals = detect_speech_intervals(
+                args.media,
+                selected_audio,
+                args.vad_threshold,
+                duration=duration,
+            )
+            vad_elapsed = time.monotonic() - vad_started
+            speech_seconds = sum(
+                interval.end - interval.start for interval in speech_intervals
+            )
+            vad_summary.update(
+                status="active" if speech_intervals else "no speech detected",
+                interval_count=len(speech_intervals),
+                speech_seconds=round(speech_seconds, 3),
+                analysis_seconds=round(vad_elapsed, 3),
+                threshold=args.vad_threshold,
+            )
+            if speech_intervals:
+                adjusted_starts = adjust_probes_to_speech(
+                    starts,
+                    speech_intervals,
+                    duration,
+                    args.window,
+                    preserve_media_edges=True,
+                )
+                moved = sum(
+                    1 for before, after in zip(starts, adjusted_starts)
+                    if abs(before - after) >= 0.001
+                )
+                starts = adjusted_starts
+                print(
+                    f"Voice activity: {len(speech_intervals)} speech intervals "
+                    f"({speech_seconds:.1f}s), analyzed in {vad_elapsed:.2f}s; "
+                    f"adjusted {moved} initial probe(s).",
+                    flush=True,
+                )
+            else:
+                print("Voice activity found no speech; using original probes.", flush=True)
+        except Exception as error:
+            vad_summary.update(
+                status="fallback",
+                error=str(error),
+                analysis_seconds=round(time.monotonic() - vad_started, 3),
+            )
+            print(
+                f"Voice activity unavailable ({error}); using original probes.",
+                flush=True,
+            )
     existing_starts = {round(anchor.sample_start, 3) for anchor in anchors}
     starts = [start for start in starts if start not in existing_starts]
 
@@ -1615,6 +1822,26 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
                 cue_count=len(cues),
                 eligible_cue_indices=eligible_cues,
             )
+            start_covered, end_covered = edge_cues_are_covered(
+                anchors, len(cues), eligible_cue_indices=eligible_cues
+            )
+            if speech_intervals and start_covered and end_covered:
+                proposals = adjust_probes_to_speech(
+                    proposals,
+                    speech_intervals,
+                    duration,
+                    args.window,
+                    search_radius=args.window * 0.25,
+                    preserve_media_edges=True,
+                )
+                proposals = [
+                    start
+                    for start in proposals
+                    if not any(
+                        abs(start - existing) < args.window * 0.35
+                        for existing in [anchor.sample_start for anchor in anchors]
+                    )
+                ]
             pending_starts = proposals[: min(2, remaining)]
             automatic_probes += len(pending_starts)
             if pending_starts:
@@ -1671,6 +1898,7 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
         len(cues),
         eligible_cues,
         exclusion_counts,
+        vad_summary,
     )
     if args.report:
         args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -1820,6 +2048,8 @@ def batch_main(argv: Sequence[str]) -> int:
     parser.add_argument("--compute-type", default="int8")
     parser.add_argument("--model-dir", type=Path)
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--no-vad", action="store_true")
+    parser.add_argument("--vad-threshold", type=float, default=0.5)
     parser.add_argument("--report-dir", type=Path)
     parser.add_argument("--review-dir", type=Path)
     args = parser.parse_args(argv)
@@ -1858,6 +2088,9 @@ def batch_main(argv: Sequence[str]) -> int:
             forwarded.extend(["--audio-language", args.audio_language])
         if args.model_dir:
             forwarded.extend(["--model-dir", str(args.model_dir)])
+        if args.no_vad:
+            forwarded.append("--no-vad")
+        forwarded.extend(["--vad-threshold", str(args.vad_threshold)])
         if args.report_dir:
             forwarded.extend(["--report", str(args.report_dir / f"{subtitle.name}.cuesync.json")])
         if args.review_dir:

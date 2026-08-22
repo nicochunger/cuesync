@@ -89,6 +89,28 @@ region. Only their text is excluded from Whisper matching and semantic edge
 coverage. Terminal output, JSON reports, HTML reviews, and `cuesync inspect`
 show how many cues were used or excluded and, in JSON reports, why.
 
+### Voice-activity-aware sampling
+
+Before transcription, CueSync uses faster-whisper's bundled Silero VAD to map
+likely speech in the selected audio track. Middle probes are moved locally
+toward dialogue-rich windows, reducing samples wasted on silence, music, or
+long transitions. Literal media-edge probes remain pinned, and adaptive probes
+are adjusted only after the first and last dialogue cues have been covered, so
+VAD cannot weaken edge validation or boundary refinement.
+
+VAD is enabled by default and adds a short full-audio analysis pass without
+transcribing the episode. If it fails, CueSync reports the reason and falls
+back to its original deterministic probe positions. It can be disabled or
+tuned when needed:
+
+```bash
+cuesync video.mkv subtitles.srt --in-place --no-vad
+cuesync video.mkv subtitles.srt --in-place --vad-threshold 0.6
+```
+
+VAD status, detected speech duration, interval count, and analysis runtime are
+included in JSON and HTML reports.
+
 ### Check compatibility first
 
 Use the read-only preflight command before a long run, particularly when a
@@ -205,6 +227,8 @@ Useful runtime options include:
 - `--model-dir DIRECTORY`: optional model download/cache directory.
 - `--report FILE`: optional JSON diagnostics report.
 - `--review FILE`: optional self-contained HTML diagnostic review.
+- `--no-vad`: disable voice-activity-aware probe placement.
+- `--vad-threshold VALUE`: set the Silero speech threshold; defaults to `0.5`.
 
 Supported input and output formats are `.srt`, `.vtt`, `.ass`, and `.ssa`.
 All retain their original extension and non-timing content.

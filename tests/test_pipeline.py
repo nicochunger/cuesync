@@ -17,10 +17,13 @@ from cuesync import (
     LocalMatch,
     PiecewiseModel,
     PiecewiseSegment,
+    SpeechInterval,
     TranscriptWord,
     fit_piecewise_model,
     fit_timing_model,
     default_sample_starts,
+    adjust_probe_to_speech,
+    adjust_probes_to_speech,
     find_discontinuities,
     local_align,
     normalize_tokens,
@@ -39,6 +42,7 @@ from cuesync.engine import (
     render_review_html,
     render_document,
     subtitle_word_stream,
+    speech_seconds_in_window,
     validate_candidate_text,
 )
 from cuesync.subtitles import parse_subtitle, render_subtitle
@@ -452,6 +456,36 @@ class PiecewiseModelTests(unittest.TestCase):
 
 
 class SamplingTests(unittest.TestCase):
+    def test_vad_moves_probe_to_nearby_speech_rich_window(self):
+        intervals = [SpeechInterval(80.0, 90.0), SpeechInterval(92.0, 98.0)]
+        adjusted = adjust_probe_to_speech(
+            60.0, intervals, duration=200.0, window=20.0
+        )
+        self.assertGreater(adjusted, 60.0)
+        self.assertGreater(
+            speech_seconds_in_window(intervals, adjusted, adjusted + 20.0),
+            speech_seconds_in_window(intervals, 60.0, 80.0),
+        )
+
+    def test_vad_keeps_probe_when_no_speech_map_is_available(self):
+        self.assertEqual(
+            adjust_probes_to_speech([0.0, 50.0], [], duration=100.0, window=20.0),
+            [0.0, 50.0],
+        )
+
+    def test_vad_can_pin_literal_media_edges(self):
+        intervals = [SpeechInterval(40.0, 90.0)]
+        self.assertEqual(
+            adjust_probes_to_speech(
+                [0.0, 80.0],
+                intervals,
+                duration=100.0,
+                window=20.0,
+                preserve_media_edges=True,
+            ),
+            [0.0, 80.0],
+        )
+
     def test_default_samples_cover_episode_edges(self):
         starts = default_sample_starts(duration=1300, window=45, count=5)
         self.assertEqual(starts[0], 0.0)
