@@ -11,7 +11,11 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from .models import Anchor, AudioStream, CueObservation, PiecewiseModel, TimingModel
-from .timing import edge_cues_are_covered, find_discontinuities
+from .timing import (
+    _covered_cue_indices,
+    edge_cues_are_covered,
+    find_discontinuities,
+)
 
 
 REPORT_SCHEMA_VERSION = 2
@@ -180,4 +184,3 @@ def reusable_anchors(report: Path, media: Path, subtitle: Path) -> tuple[list[An
         ]
         anchors.append(Anchor(**raw_anchor))
     return anchors, float(payload.get("sample_window_seconds", 45.0))
-

@@ -278,8 +278,17 @@ Run the tests from the repository root:
 python -m unittest discover -s tests -v
 ```
 
+Run the FFmpeg integration fixture separately:
+
+```bash
+python -m unittest discover -s integration_tests -v
+```
+
 GitHub Actions runs the same suite on Linux, macOS, and Windows for every push
-and pull request.
+and pull request. A separate Linux integration job generates a tiny synthetic
+media fixture and exercises real FFprobe inspection and FFmpeg extraction
+through the final synchronized subtitle output; its ASR words are deterministic
+so the test requires no model download.
 
 The CLI reports expected input, dependency, media, and model failures without a
 Python traceback. Exit status 2 means invalid input, 3 a missing dependency, 4
