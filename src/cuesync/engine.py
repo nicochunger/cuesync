@@ -738,12 +738,12 @@ def install_in_place(
     candidate_text: str,
     media_duration: float,
 ) -> None:
-    """Atomically replace a subtitle, with external backup and rollback."""
+    """Atomically replace a subtitle, with a system-temp backup and rollback."""
     original_mode = subtitle.stat().st_mode & 0o777
-    with tempfile.TemporaryDirectory(prefix="cuesync-install-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="cuesync-install-") as directory:
         backup = Path(directory) / subtitle.name
         shutil.copy2(subtitle, backup)
-        staging = subtitle.with_name(f".{subtitle.name}.whisper-sync.tmp")
+        staging = subtitle.with_name(f".{subtitle.name}.cuesync.tmp")
         try:
             staging.write_text(candidate_text, encoding="utf-8")
             os.chmod(staging, original_mode)
@@ -879,6 +879,8 @@ def report_payload(
     subtitle: Path,
     duration: float,
     model_name: str,
+    device: str,
+    language: str | None,
     compute_type: str,
     window: float,
     lead_seconds: float,
@@ -903,6 +905,8 @@ def report_payload(
         "duration": duration,
         "whisper_model": model_name,
         "transcription_backend": "faster-whisper",
+        "device": device,
+        "language": language or "auto",
         "compute_type": compute_type,
         "sample_window_seconds": window,
         "subtitle_lead_seconds": lead_seconds,
@@ -1111,7 +1115,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("media", type=Path)
     parser.add_argument("subtitle", type=Path)
-    destination = parser.add_mutually_exclusive_group()
+    destination = parser.add_mutually_exclusive_group(required=True)
     destination.add_argument(
         "--output", type=Path, help="write a candidate only when the model is safe"
     )
@@ -1120,14 +1124,32 @@ def main() -> int:
         action="store_true",
         help="transactionally replace the input subtitle after all safety checks",
     )
-    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help="optionally save a JSON diagnostics report",
+    )
     parser.add_argument("--model", default="base.en")
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help="faster-whisper device, such as cpu or cuda (default: cpu)",
+    )
+    parser.add_argument(
+        "--language",
+        default="en",
+        help="spoken/subtitle language code, or 'auto' to detect it (default: en)",
+    )
     parser.add_argument(
         "--compute-type",
         default="int8",
-        help="CPU compute type (default: int8)",
+        help="faster-whisper compute type (default: int8)",
     )
-    parser.add_argument("--model-dir", type=Path, required=True)
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        help="optional model cache directory (uses the standard cache by default)",
+    )
     parser.add_argument("--window", type=float, default=45.0)
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--sample-at", action="append", default=[], help="explicit window start seconds; comma-separated or repeated")
@@ -1161,6 +1183,28 @@ def main() -> int:
         help="offset jump that triggers a boundary-refinement recommendation",
     )
     args = parser.parse_args()
+
+    if not args.media.is_file():
+        parser.error(f"media file does not exist: {args.media}")
+    if not args.subtitle.is_file():
+        parser.error(f"subtitle file does not exist: {args.subtitle}")
+    language = None if args.language.lower() == "auto" else args.language
+
+    media_path = args.media.resolve()
+    subtitle_path = args.subtitle.resolve()
+    if args.output:
+        output_path = args.output.resolve()
+        if output_path == subtitle_path:
+            parser.error("--output cannot be the input subtitle; use --in-place")
+        if output_path == media_path:
+            parser.error("--output cannot overwrite the input media")
+    if args.report:
+        report_path = args.report.resolve()
+        protected_paths = {media_path, subtitle_path}
+        if args.output:
+            protected_paths.add(args.output.resolve())
+        if report_path in protected_paths:
+            parser.error("--report must be different from all input and output files")
 
     cues = parse_srt(args.subtitle)
     subtitle_words = subtitle_word_stream(cues)
@@ -1201,7 +1245,7 @@ def main() -> int:
     transcriber = None
     if starts:
         print(
-            f"Loading {args.model} via faster-whisper on CPU "
+            f"Loading {args.model} via faster-whisper on {args.device} "
             f"({args.compute_type})...",
             flush=True,
         )
@@ -1210,6 +1254,8 @@ def main() -> int:
             args.model_dir,
             args.threads,
             args.compute_type,
+            args.device,
+            language,
         )
     elif anchors:
         print("No new probes needed; using all reusable anchors.", flush=True)
@@ -1217,7 +1263,7 @@ def main() -> int:
     initial_new_samples = len(starts)
     automatic_probes = 0
     pending_starts = starts
-    with tempfile.TemporaryDirectory(prefix="cuesync-", dir="/tmp") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="cuesync-") as temp_dir:
         temp_path = Path(temp_dir)
         processed_new = 0
         while pending_starts:
@@ -1312,6 +1358,8 @@ def main() -> int:
         args.subtitle,
         duration,
         args.model,
+        args.device,
+        language,
         args.compute_type,
         args.window,
         args.lead_ms / 1000,
@@ -1322,14 +1370,16 @@ def main() -> int:
         dense,
         len(cues),
     )
-    args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if args.report:
+        args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(
         f"Timing model: {timing_model.kind}; safe={timing_model.safe}; "
         f"scale={timing_model.scale:.9f}; intercept={timing_model.intercept:+.3f}s; "
         f"max residual={timing_model.max_residual:.3f}s. {timing_model.reason}",
         flush=True,
     )
-    print(f"Report: {args.report}", flush=True)
+    if args.report:
+        print(f"Report: {args.report}", flush=True)
     start_edge_covered, end_edge_covered = edge_cues_are_covered(
         anchors, len(cues)
     )
@@ -1381,6 +1431,7 @@ def main() -> int:
             print(f"Candidate ({candidate_kind}): {args.output}", flush=True)
         else:
             print("No candidate written: confidence gate rejected the timing model.", flush=True)
+            return 2
     elif args.in_place:
         if candidate_text is not None:
             install_in_place(args.subtitle, cues, candidate_text, duration)

@@ -46,26 +46,30 @@ class FasterWhisperTranscriber:
     def __init__(
         self,
         model_name: str,
-        model_dir: Path,
+        model_dir: Path | None,
         threads: int,
         compute_type: str,
+        device: str,
+        language: str | None,
     ) -> None:
         from faster_whisper import WhisperModel
 
         self.compute_type = compute_type
-        self.model = WhisperModel(
-            model_name,
-            device="cpu",
-            compute_type=compute_type,
-            cpu_threads=threads,
-            num_workers=1,
-            download_root=str(model_dir),
-        )
+        self.language = language
+        model_options = {
+            "device": device,
+            "compute_type": compute_type,
+            "cpu_threads": threads,
+            "num_workers": 1,
+        }
+        if model_dir is not None:
+            model_options["download_root"] = str(model_dir)
+        self.model = WhisperModel(model_name, **model_options)
 
     def transcribe(self, audio: Path) -> dict:
         segments, _ = self.model.transcribe(
             str(audio),
-            language="en",
+            language=self.language,
             task="transcribe",
             word_timestamps=True,
             temperature=0,
@@ -78,8 +82,12 @@ class FasterWhisperTranscriber:
 
 def load_transcriber(
     model_name: str,
-    model_dir: Path,
+    model_dir: Path | None,
     threads: int,
     compute_type: str,
+    device: str = "cpu",
+    language: str | None = "en",
 ) -> Transcriber:
-    return FasterWhisperTranscriber(model_name, model_dir, threads, compute_type)
+    return FasterWhisperTranscriber(
+        model_name, model_dir, threads, compute_type, device, language
+    )

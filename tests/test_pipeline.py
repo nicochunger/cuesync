@@ -2,8 +2,10 @@ import tempfile
 import unittest
 import json
 import hashlib
+import sys
 from types import SimpleNamespace
 from pathlib import Path
+from unittest.mock import patch
 
 from cuesync import (
     Anchor,
@@ -26,7 +28,7 @@ from cuesync import (
     reusable_anchors,
     sampling_is_dense_enough,
 )
-from cuesync.transcription import canonicalize_faster_segments
+from cuesync.transcription import FasterWhisperTranscriber, canonicalize_faster_segments
 
 
 def anchor(position: float, offset: float, accepted: bool = True) -> Anchor:
@@ -97,6 +99,24 @@ class TokenTests(unittest.TestCase):
         self.assertAlmostEqual(
             result["segments"][0]["words"][0]["probability"], 0.9
         )
+
+    def test_transcriber_uses_standard_cache_when_model_dir_is_omitted(self):
+        calls = []
+
+        class FakeWhisperModel:
+            def __init__(self, model_name, **options):
+                calls.append((model_name, options))
+
+        fake_module = SimpleNamespace(WhisperModel=FakeWhisperModel)
+        with patch.dict(sys.modules, {"faster_whisper": fake_module}):
+            transcriber = FasterWhisperTranscriber(
+                "base.en", None, 2, "int8", "cpu", "en"
+            )
+
+        self.assertEqual(transcriber.language, "en")
+        self.assertEqual(calls[0][0], "base.en")
+        self.assertEqual(calls[0][1]["device"], "cpu")
+        self.assertNotIn("download_root", calls[0][1])
 
 
 class AlignmentTests(unittest.TestCase):
@@ -399,7 +419,7 @@ class SrtTests(unittest.TestCase):
             install_in_place(path, original, shifted, media_duration=30)
             self.assertEqual(path.read_text(encoding="utf-8"), shifted)
             self.assertFalse(
-                path.with_name(".episode.en.srt.whisper-sync.tmp").exists()
+                path.with_name(".episode.en.srt.cuesync.tmp").exists()
             )
 
 

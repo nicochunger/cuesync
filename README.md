@@ -1,107 +1,157 @@
 # CueSync
 
-`cuesync` checks subtitle timing against real dialogue without
-transcribing an entire episode.
+CueSync synchronizes existing SRT subtitles to their matching video or audio.
+It samples short sections of the media, transcribes them locally with
+faster-whisper, aligns the recognized words to the subtitle text, and adjusts
+the cue timestamps.
 
-CueSync uses faster-whisper through CTranslate2, with `base.en` and INT8 CPU
-inference by default:
+It can correct a constant offset, gradual timing drift, or separate sections
+that need different corrections. CueSync validates every result and refuses to
+write it when the evidence is not strong enough. It only retimes existing cues;
+it does not add subtitles for dialogue missing from the input SRT.
 
-```bash
-cuesync ... --compute-type int8
-```
+## Requirements
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the first full-episode CPU comparison.
+- Python 3.10 or newer
+- FFmpeg and ffprobe available on `PATH`
+- Enough free space to download a faster-whisper model on first use
 
-It extracts five 45-second audio windows by default, transcribes them locally
-with Whisper word timestamps, normalizes the transcript and subtitle words,
-and uses Smith-Waterman local sequence alignment to find each transcript inside
-the full subtitle text. Minor one-character recognition errors use bounded
-Levenshtein matching.
-
-For every strong text match, cue-start times produce robust cue-level timing
-observations. The tool automatically adds targeted midpoint probes until the
-episode is sampled densely enough and suspected timing boundaries are closely
-bracketed. It can produce:
-
-- constant shift, when every sampled offset agrees;
-- affine shift, for a small smooth frame-rate drift;
-- piecewise affine corrections, when cue ranges require different offsets or
-  drift rates.
-
-When offsets jump, robust change-point detection finds the cue boundaries. A
-piecewise correction is accepted only when every region has enough observations,
-residuals stay within tolerance, each boundary is bracketed within 12 cues, and
-the transformed SRT remains monotonic and inside the media duration.
-
-Probe selection fills required episode-wide coverage before zooming into timing
-boundaries. It subtracts a provisional affine trend before looking for jumps,
-so normal frame-rate drift is not mistaken for dozens of discontinuities. The
-segmenter also stops splitting as soon as one affine region already meets the
-accuracy limits.
-
-Coverage is based on trustworthy subtitle matches, not merely on extracting an
-audio window at a particular time. Initial probes include the literal beginning
-and end of the episode. If an edge window contains dialogue that is absent from
-the SRT (or otherwise cannot be matched), the tool automatically walks inward
-from that edge until it observes the first or last few subtitle cues. Rejected
-and no-text windows do not fill coverage gaps. If the automatic-probe budget is
-exhausted without trustworthy evidence at both subtitle edges, no candidate is
-installed.
-
-The synchronizer only retimes existing cues; it does not invent subtitles for
-dialogue missing from the source SRT. Missing opening dialogue therefore remains
-unsubtitled while the first real cue is aligned to its matching spoken line.
-
-`--reuse-report` can resume an interrupted or previously unresolved run without
-retranscribing saved probes. Normal use does not require manually selecting
-sample positions. Reports include a source-SRT hash and are rejected if the
-subtitle changed, preventing cached offsets from being applied twice.
+The default configuration uses the English `base.en` model on the CPU with
+INT8 inference. Audio and transcription stay on the local machine. Model files
+use the standard faster-whisper cache unless `--model-dir` is supplied.
 
 ## Installation
 
-The command needs Python 3.10+ and FFmpeg/ffprobe. Its Python ASR dependency is
-faster-whisper. For the Jellyfin workspace, install this checkout into the
-existing CueSync virtual environment without downloading replacement
-dependencies:
+Install directly from GitHub:
 
 ```bash
-/root/projects/jellyfin/venv/bin/pip install \
-  --no-deps --no-build-isolation -e \
-  /root/projects/jellyfin/cuesync
+python -m pip install "cuesync @ git+https://github.com/nicochunger/cuesync.git"
+```
+
+For development, clone the repository and install it in editable mode:
+
+```bash
+git clone https://github.com/nicochunger/cuesync.git
+cd cuesync
+python -m venv .venv
+```
+
+Activate the virtual environment:
+
+```bash
+# Linux and macOS
+source .venv/bin/activate
+
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+```
+
+Then install CueSync:
+
+```bash
+python -m pip install -e .
 ```
 
 ## Usage
 
-Example:
+Pass the matching media and SRT paths, then choose exactly one destination
+mode.
+
+Write a new synchronized subtitle file while leaving the source unchanged:
 
 ```bash
-env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 nice -n 15 \
-  /root/projects/jellyfin/venv/bin/cuesync \
-  '/path/to/episode.mkv' '/path/to/episode.en.srt' \
-  --model-dir /root/projects/jellyfin/stable-ts-models \
-  --report /tmp/episode.cuesync.json \
-  --output /tmp/episode.cuesync.en.srt
+cuesync "/path/to/video.mkv" "/path/to/subtitles.srt" \
+  --output "/path/to/subtitles.synced.srt"
 ```
 
-An output SRT is created only after the confidence gate accepts a global or
-piecewise model. With `--output`, reports and candidates can stay in `/tmp` and
-the live Jellyfin subtitle is not changed.
+Replace the source subtitle after transactional validation:
 
-For a complete automated synchronization, use `--in-place` instead of
-`--output`. The script validates the candidate, backs up the original under
-`/tmp`, atomically replaces the live SRT, validates it again, rolls back on any
-failure, and removes its temporary backup after success.
+```bash
+cuesync "/path/to/video.mkv" "/path/to/subtitles.srt" --in-place
+```
 
-## Project layout
+On Windows, the same command can use Windows paths:
 
-- `src/cuesync/engine.py` contains the alignment, timing-model,
-  adaptive-probing, validation, and command orchestration logic.
-- `src/cuesync/models.py` contains the shared domain dataclasses.
-- `src/cuesync/__main__.py` supports `python -m cuesync`.
+```powershell
+cuesync "D:\Videos\video.mkv" "D:\Videos\subtitles.srt" `
+  --output "D:\Videos\subtitles.synced.srt"
+```
+
+The first run downloads the selected speech-recognition model. To control
+where models are stored, pass a normal directory on your system:
+
+```bash
+cuesync video.mkv subtitles.srt --output subtitles.synced.srt \
+  --model-dir "/path/to/model-cache"
+```
+
+An optional JSON report records the sampled anchors and fitted timing model:
+
+```bash
+cuesync video.mkv subtitles.srt --output subtitles.synced.srt \
+  --report cuesync-report.json
+```
+
+The report can resume a compatible run without retranscribing its saved
+samples:
+
+```bash
+cuesync video.mkv subtitles.srt --output subtitles.synced.srt \
+  --reuse-report cuesync-report.json --report updated-report.json
+```
+
+Useful runtime options include:
+
+- `--model MODEL`: faster-whisper model name or local model path; defaults to
+  `base.en`.
+- `--language CODE`: spoken and subtitle language; defaults to `en`. Use
+  `auto` for language detection and select a multilingual model such as
+  `--model base`.
+- `--device cpu|cuda`: inference device; defaults to `cpu`.
+- `--compute-type TYPE`: faster-whisper compute type; defaults to `int8`.
+- `--threads N`: CPU inference threads; defaults to `2`.
+- `--model-dir DIRECTORY`: optional model download/cache directory.
+- `--report FILE`: optional JSON diagnostics report.
+
+Run `cuesync --help` for all tuning and sampling options.
+
+## How it works
+
+CueSync initially extracts five 45-second audio windows with FFmpeg. It obtains
+word timestamps from faster-whisper, normalizes the transcript and subtitle
+words, and uses local sequence alignment with bounded fuzzy matching to locate
+each transcript in the full subtitle text.
+
+The timing observations are fitted as a constant shift, an affine correction
+for gradual drift, or piecewise affine corrections. Adaptive probes fill gaps
+and narrow suspected timing boundaries automatically. The output is accepted
+only when coverage reaches the meaningful beginning and end of the subtitle,
+the fitted residuals remain within tolerance, boundaries are sufficiently
+bracketed, and the result remains monotonic and within the media duration.
+
+If opening or ending dialogue is absent from the SRT, CueSync walks its probes
+inward until it finds the first or last available cues. The missing dialogue
+remains unsubtitled, while the available cues can still be aligned correctly.
+
+With `--in-place`, CueSync writes and validates a staging file beside the input,
+keeps a rollback copy in the operating system's temporary directory, atomically
+replaces the source, validates it again, and removes the temporary files after
+success.
+
+## Development
+
+The package uses a `src` layout:
+
+- `src/cuesync/engine.py` contains alignment, timing models, adaptive probing,
+  validation, and command orchestration.
+- `src/cuesync/transcription.py` contains the faster-whisper adapter.
+- `src/cuesync/models.py` contains shared domain dataclasses.
 - `tests/test_pipeline.py` contains the regression suite.
 
-Run the tests from this repository with:
+Run the tests from the repository root:
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 ```
+
+CueSync is distributed under the MIT License.

@@ -5,16 +5,34 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cuesync"
 version = "0.1.0"
-description = "Adaptive subtitle synchronization using sampled Whisper anchors"
+description = "Synchronize SRT subtitles from sampled speech-to-text anchors"
 readme = "README.md"
 requires-python = ">=3.10"
-authors = [{name = "Jellyfin maintenance"}]
+authors = [{name = "CueSync contributors"}]
+license = {file = "LICENSE"}
+keywords = ["subtitles", "synchronization", "whisper", "srt", "ffmpeg"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Sound/Audio :: Speech",
+  "Topic :: Multimedia :: Video",
+]
 dependencies = [
   "faster-whisper>=1.2,<2",
 ]
 
 [project.scripts]
 cuesync = "cuesync.engine:main"
+
+[project.urls]
+Homepage = "https://github.com/nicochunger/cuesync"
+Repository = "https://github.com/nicochunger/cuesync"
+Issues = "https://github.com/nicochunger/cuesync/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
