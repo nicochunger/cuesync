@@ -262,8 +262,12 @@ success.
 
 The package uses a `src` layout:
 
-- `src/cuesync/engine.py` contains alignment, timing models, adaptive probing,
-  validation, and command orchestration.
+- `src/cuesync/alignment.py` normalizes dialogue and aligns transcript words.
+- `src/cuesync/media.py` handles FFprobe, FFmpeg extraction, and speech maps.
+- `src/cuesync/timing.py` fits timing models and safely writes subtitles.
+- `src/cuesync/reporting.py` produces JSON and HTML diagnostics.
+- `src/cuesync/cli.py` implements single-file, batch, and inspect workflows.
+- `src/cuesync/engine.py` is a small compatibility facade for older imports.
 - `src/cuesync/transcription.py` contains the faster-whisper adapter.
 - `src/cuesync/models.py` contains shared domain dataclasses.
 - `tests/test_pipeline.py` contains the regression suite.
@@ -273,5 +277,12 @@ Run the tests from the repository root:
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+GitHub Actions runs the same suite on Linux, macOS, and Windows for every push
+and pull request.
+
+The CLI reports expected input, dependency, media, and model failures without a
+Python traceback. Exit status 2 means invalid input, 3 a missing dependency, 4
+an FFmpeg/FFprobe failure, 5 a model failure, and 130 an interrupted run.
 
 CueSync is distributed under the MIT License.

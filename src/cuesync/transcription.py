@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable, Protocol
 
+from .errors import DependencyError, ModelError
+
 
 class Transcriber(Protocol):
     compute_type: str
@@ -52,7 +54,12 @@ class FasterWhisperTranscriber:
         device: str,
         language: str | None,
     ) -> None:
-        from faster_whisper import WhisperModel
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as error:
+            raise DependencyError(
+                "faster-whisper is not installed; install CueSync with its dependencies"
+            ) from error
 
         self.compute_type = compute_type
         self.language = language
@@ -64,20 +71,28 @@ class FasterWhisperTranscriber:
         }
         if model_dir is not None:
             model_options["download_root"] = str(model_dir)
-        self.model = WhisperModel(model_name, **model_options)
+        try:
+            self.model = WhisperModel(model_name, **model_options)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ModelError(
+                f"could not load speech model {model_name!r}: {error}"
+            ) from error
 
     def transcribe(self, audio: Path) -> dict:
-        segments, _ = self.model.transcribe(
-            str(audio),
-            language=self.language,
-            task="transcribe",
-            word_timestamps=True,
-            temperature=0,
-            beam_size=5,
-            condition_on_previous_text=False,
-            vad_filter=False,
-        )
-        return canonicalize_faster_segments(segments)
+        try:
+            segments, _ = self.model.transcribe(
+                str(audio),
+                language=self.language,
+                task="transcribe",
+                word_timestamps=True,
+                temperature=0,
+                beam_size=5,
+                condition_on_previous_text=False,
+                vad_filter=False,
+            )
+            return canonicalize_faster_segments(segments)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ModelError(f"speech transcription failed: {error}") from error
 
 
 def load_transcriber(

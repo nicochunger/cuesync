@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuesync"
-version = "0.5.0"
+version = "0.6.0"
 description = "Synchronize subtitle files from sampled speech-to-text anchors"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,7 +27,7 @@ dependencies = [
 ]
 
 [project.scripts]
-cuesync = "cuesync.engine:main"
+cuesync = "cuesync.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/nicochunger/cuesync"

@@ -2,7 +2,9 @@ import tempfile
 import unittest
 import json
 import hashlib
+import io
 import sys
+from contextlib import redirect_stderr
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
@@ -47,6 +49,8 @@ from cuesync.engine import (
 )
 from cuesync.subtitles import parse_subtitle, render_subtitle
 from cuesync.transcription import FasterWhisperTranscriber, canonicalize_faster_segments
+from cuesync.cli import main
+from cuesync.errors import DependencyError
 
 
 def anchor(position: float, offset: float, accepted: bool = True) -> Anchor:
@@ -640,6 +644,28 @@ class SrtTests(unittest.TestCase):
             self.assertFalse(
                 path.with_name(".episode.en.srt.cuesync.tmp").exists()
             )
+
+
+class CliErrorTests(unittest.TestCase):
+    def test_expected_failure_has_stable_exit_code_without_traceback(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["cuesync", "media.mkv", "sub.srt"]),
+            patch("cuesync.cli.sync_main", side_effect=DependencyError("ffmpeg missing")),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(), 3)
+        self.assertEqual(stderr.getvalue(), "CueSync error: ffmpeg missing\n")
+
+    def test_keyboard_interrupt_returns_shell_standard_status(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["cuesync"]),
+            patch("cuesync.cli.sync_main", side_effect=KeyboardInterrupt),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(), 130)
+        self.assertEqual(stderr.getvalue(), "CueSync interrupted.\n")
 
 
 if __name__ == "__main__":
