@@ -14,6 +14,19 @@ class Cue:
     lines: list[str]
 
 
+@dataclass(frozen=True)
+class AudioStream:
+    """An audio stream addressable by its zero-based audio-stream ordinal."""
+
+    ordinal: int
+    index: int
+    language: str | None
+    title: str | None
+    channels: int | None
+    channel_layout: str
+    is_default: bool
+
+
 @dataclass
 class SubtitleWord:
     token: str

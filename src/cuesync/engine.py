@@ -19,6 +19,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from dataclasses import asdict
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from .models import (
+    AudioStream,
     Anchor,
     Cue,
     CueObservation,
@@ -51,6 +53,14 @@ SOUND_PAREN_RE = re.compile(
     r"door|phone|ring|groan|sniff|cry|clears? throat)[^)]*\)",
     re.IGNORECASE,
 )
+LANGUAGE_ALIASES = {
+    "eng": "en", "deu": "de", "ger": "de", "fra": "fr", "fre": "fr",
+    "spa": "es", "ita": "it", "por": "pt", "nld": "nl", "dut": "nl",
+    "rus": "ru", "jpn": "ja", "kor": "ko", "zho": "zh", "chi": "zh",
+    "ara": "ar", "hin": "hi", "pol": "pl", "tur": "tr", "swe": "sv",
+    "nor": "no", "dan": "da", "fin": "fi", "ces": "cs", "cze": "cs",
+    "hun": "hu", "ron": "ro", "rum": "ro", "ukr": "uk", "heb": "he",
+}
 
 
 def parse_time(parts: Sequence[str]) -> float:
@@ -779,24 +789,84 @@ def render_srt(cues: Sequence[Cue], model: TimingModel) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
-def probe_media(path: Path) -> tuple[float, str]:
+def audio_streams(path: Path) -> tuple[float, list[AudioStream]]:
+    """Return media duration and every selectable audio stream."""
     command = [
         "ffprobe",
         "-v",
         "error",
-        "-select_streams",
-        "a:0",
         "-show_entries",
-        "stream=channel_layout:format=duration",
+        "format=duration:stream=index,codec_type,channels,channel_layout:"
+        "stream_tags=language,title:stream_disposition=default",
         "-of",
         "json",
         str(path),
     ]
     data = json.loads(subprocess.run(command, check=True, capture_output=True, text=True).stdout)
     duration = float(data["format"]["duration"])
-    streams = data.get("streams", [])
-    layout = streams[0].get("channel_layout", "") if streams else ""
-    return duration, layout
+    streams: list[AudioStream] = []
+    for raw in data.get("streams", []):
+        if raw.get("codec_type") != "audio":
+            continue
+        tags = raw.get("tags", {})
+        streams.append(
+            AudioStream(
+                ordinal=len(streams),
+                index=int(raw["index"]),
+                language=tags.get("language") or None,
+                title=tags.get("title") or None,
+                channels=int(raw["channels"]) if raw.get("channels") else None,
+                channel_layout=raw.get("channel_layout", ""),
+                is_default=bool(raw.get("disposition", {}).get("default", 0)),
+            )
+        )
+    if not streams:
+        raise ValueError("media has no audio streams")
+    return duration, streams
+
+
+def choose_audio_stream(
+    streams: Sequence[AudioStream],
+    ordinal: int | None = None,
+    language: str | None = None,
+) -> AudioStream:
+    """Select an explicitly requested stream, then language/default preference."""
+    if ordinal is not None:
+        if ordinal < 0 or ordinal >= len(streams):
+            raise ValueError(
+                f"audio stream {ordinal} is unavailable; media has {len(streams)} audio stream(s)"
+            )
+        return streams[ordinal]
+    candidates = list(streams)
+    if language:
+        requested = LANGUAGE_ALIASES.get(language.lower(), language.lower())
+        candidates = [
+            stream
+            for stream in streams
+            if stream.language
+            and LANGUAGE_ALIASES.get(
+                stream.language.lower(), stream.language.lower()
+            ) == requested
+        ]
+        if not candidates:
+            available = ", ".join(
+                stream.language or "und" for stream in streams
+            )
+            raise ValueError(
+                f"no audio stream with language {language!r}; available: {available}"
+            )
+    return next(
+        (stream for stream in candidates if stream.is_default), candidates[0]
+    )
+
+
+def probe_media(
+    path: Path,
+    audio_stream: int | None = None,
+    audio_language: str | None = None,
+) -> tuple[float, AudioStream]:
+    duration, streams = audio_streams(path)
+    return duration, choose_audio_stream(streams, audio_stream, audio_language)
 
 
 def default_sample_starts(duration: float, window: float, count: int) -> list[float]:
@@ -811,7 +881,7 @@ def default_sample_starts(duration: float, window: float, count: int) -> list[fl
 
 
 def extract_audio_window(
-    media: Path, output: Path, start: float, window: float, channel_layout: str
+    media: Path, output: Path, start: float, window: float, stream: AudioStream
 ) -> None:
     command = [
         "ffmpeg",
@@ -825,9 +895,12 @@ def extract_audio_window(
         "-t",
         f"{window:.3f}",
         "-map",
-        "0:a:0",
+        f"0:a:{stream.ordinal}",
     ]
-    has_center = any(marker in channel_layout for marker in ("3.0", "4.0", "5.1", "6.1", "7.1"))
+    has_center = any(
+        marker in stream.channel_layout
+        for marker in ("3.0", "4.0", "5.1", "6.1", "7.1")
+    )
     if has_center:
         command.extend(["-af", "pan=mono|c0=FC"])
     else:
@@ -878,6 +951,7 @@ def report_payload(
     media: Path,
     subtitle: Path,
     duration: float,
+    audio_stream: AudioStream,
     model_name: str,
     device: str,
     language: str | None,
@@ -903,6 +977,7 @@ def report_payload(
         "subtitle": str(subtitle),
         "subtitle_sha256": hashlib.sha256(subtitle.read_bytes()).hexdigest(),
         "duration": duration,
+        "audio_stream": asdict(audio_stream),
         "whisper_model": model_name,
         "transcription_backend": "faster-whisper",
         "device": device,
@@ -922,6 +997,62 @@ def report_payload(
         },
         "discontinuities": [asdict(item) for item in discontinuities],
     }
+
+
+def render_review_html(payload: dict, candidate_kind: str | None) -> str:
+    """Render a portable, human-readable diagnostic review from a report."""
+    def escaped(value: object) -> str:
+        return html.escape(str(value))
+
+    anchors = payload["anchors"]
+    accepted = sum(bool(anchor["accepted"]) for anchor in anchors)
+    timing = payload["timing_model"]
+    piecewise = payload["piecewise_model"]
+    coverage = payload["semantic_edge_coverage"]
+    status = "Accepted" if candidate_kind else "Rejected"
+    stream = payload["audio_stream"]
+    stream_label = (
+        f"audio stream {stream['ordinal']} (index {stream['index']}, "
+        f"{stream['language'] or 'und'})"
+    )
+    anchor_rows = "\n".join(
+        "<tr>"
+        f"<td>{anchor['sample_start']:.2f}–{anchor['sample_end']:.2f}</td>"
+        f"<td>{escaped(anchor['first_cue'])}–{escaped(anchor['last_cue'])}</td>"
+        f"<td>{anchor['offset']:+.3f}s</td>"
+        f"<td>{anchor['exact_matches']}</td>"
+        f"<td>{anchor['query_coverage']:.0%}</td>"
+        f"<td>{'accepted' if anchor['accepted'] else escaped(anchor['rejection_reason'] or 'rejected')}</td>"
+        f"<td>{escaped(anchor['transcript'])}</td>"
+        "</tr>"
+        for anchor in anchors
+    ) or "<tr><td colspan='7'>No probes recorded.</td></tr>"
+    segment_rows = "\n".join(
+        "<tr>"
+        f"<td>{segment['start_cue_index'] + 1}–{segment['end_cue_index'] + 1}</td>"
+        f"<td>{segment['offset']:+.3f}s</td>"
+        f"<td>{segment['scale']:.7f}</td>"
+        f"<td>{segment['observations']}</td>"
+        f"<td>{segment['p90_residual']:.3f}s</td>"
+        "</tr>"
+        for segment in piecewise["segments"]
+    ) or "<tr><td colspan='5'>No segments fitted.</td></tr>"
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>CueSync review</title>
+<style>
+body{{font:15px/1.45 system-ui,sans-serif;margin:2rem;max-width:1200px;color:#17202a}}
+h1{{margin-bottom:.15rem}} .accepted{{color:#167d36}} .rejected{{color:#b42318}}
+table{{border-collapse:collapse;width:100%;margin:1rem 0}} th,td{{border:1px solid #d0d7de;padding:.45rem;text-align:left;vertical-align:top}}
+th{{background:#f6f8fa}} td:last-child{{max-width:36rem;white-space:pre-wrap}} code{{background:#f6f8fa;padding:.15rem .3rem}}
+</style></head><body>
+<h1>CueSync review</h1>
+<p class="{'accepted' if candidate_kind else 'rejected'}"><strong>{status}</strong>{f' — {escaped(candidate_kind)} correction written' if candidate_kind else ' — no subtitle was written'}</p>
+<p><code>{escaped(payload['media'])}</code><br><code>{escaped(payload['subtitle'])}</code><br>{escaped(stream_label)}</p>
+<h2>Confidence</h2>
+<ul><li>{accepted}/{len(anchors)} probes accepted</li><li>Temporal coverage: {'yes' if payload['sampling_dense_enough'] else 'no'}</li><li>First cues: {'yes' if coverage['start'] else 'no'}; last cues: {'yes' if coverage['end'] else 'no'}</li><li>Global model: {escaped(timing['kind'])}, safe={timing['safe']}, max residual {timing['max_residual']:.3f}s</li><li>Piecewise model: safe={piecewise['safe']}, {len(piecewise['segments'])} segment(s), boundary gap {piecewise['max_boundary_gap_cues']} cue(s)</li></ul>
+<h2>Piecewise corrections</h2><table><thead><tr><th>Cues</th><th>Offset</th><th>Scale</th><th>Observations</th><th>P90 residual</th></tr></thead><tbody>{segment_rows}</tbody></table>
+<h2>Probes</h2><table><thead><tr><th>Audio window</th><th>Matched cues</th><th>Offset</th><th>Exact words</th><th>Coverage</th><th>Status</th><th>Transcript</th></tr></thead><tbody>{anchor_rows}</tbody></table>
+</body></html>"""
 
 
 def parse_sample_starts(values: Iterable[str]) -> list[float]:
@@ -1111,7 +1242,7 @@ def propose_auto_probes(
     return selected
 
 
-def main() -> int:
+def sync_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("media", type=Path)
     parser.add_argument("subtitle", type=Path)
@@ -1128,6 +1259,20 @@ def main() -> int:
         "--report",
         type=Path,
         help="optionally save a JSON diagnostics report",
+    )
+    parser.add_argument(
+        "--review",
+        type=Path,
+        help="optionally save a self-contained HTML diagnostic review",
+    )
+    parser.add_argument(
+        "--audio-stream",
+        type=int,
+        help="zero-based audio stream ordinal to transcribe",
+    )
+    parser.add_argument(
+        "--audio-language",
+        help="require an audio stream tagged with this language code",
     )
     parser.add_argument("--model", default="base.en")
     parser.add_argument(
@@ -1182,7 +1327,7 @@ def main() -> int:
         default=1.0,
         help="offset jump that triggers a boundary-refinement recommendation",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not args.media.is_file():
         parser.error(f"media file does not exist: {args.media}")
@@ -1205,11 +1350,28 @@ def main() -> int:
             protected_paths.add(args.output.resolve())
         if report_path in protected_paths:
             parser.error("--report must be different from all input and output files")
+    if args.review:
+        review_path = args.review.resolve()
+        protected_paths = {media_path, subtitle_path}
+        if args.output:
+            protected_paths.add(args.output.resolve())
+        if args.report:
+            protected_paths.add(args.report.resolve())
+        if review_path in protected_paths:
+            parser.error("--review must be different from all input, output, and report files")
 
     cues = parse_srt(args.subtitle)
     subtitle_words = subtitle_word_stream(cues)
     subtitle_tokens = [word.token for word in subtitle_words]
-    duration, channel_layout = probe_media(args.media)
+    duration, selected_audio = probe_media(
+        args.media, args.audio_stream, args.audio_language
+    )
+    print(
+        f"Audio: stream {selected_audio.ordinal} (index {selected_audio.index}, "
+        f"language={selected_audio.language or 'und'}, "
+        f"title={selected_audio.title or 'untitled'}).",
+        flush=True,
+    )
     anchors: list[Anchor] = []
     reused_window = args.window
     if args.reuse_report:
@@ -1278,7 +1440,9 @@ def main() -> int:
                     f"{start:.2f}-{end:.2f}s...",
                     flush=True,
                 )
-                extract_audio_window(args.media, audio_path, start, end - start, channel_layout)
+                extract_audio_window(
+                    args.media, audio_path, start, end - start, selected_audio
+                )
                 result = transcriber.transcribe(audio_path)
                 transcribed_words = whisper_words(result, start)
                 match = local_align(
@@ -1357,6 +1521,7 @@ def main() -> int:
         args.media,
         args.subtitle,
         duration,
+        selected_audio,
         args.model,
         args.device,
         language,
@@ -1372,6 +1537,10 @@ def main() -> int:
     )
     if args.report:
         args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if args.review:
+        args.review.write_text(
+            render_review_html(payload, candidate_kind), encoding="utf-8"
+        )
     print(
         f"Timing model: {timing_model.kind}; safe={timing_model.safe}; "
         f"scale={timing_model.scale:.9f}; intercept={timing_model.intercept:+.3f}s; "
@@ -1380,6 +1549,8 @@ def main() -> int:
     )
     if args.report:
         print(f"Report: {args.report}", flush=True)
+    if args.review:
+        print(f"Review: {args.review}", flush=True)
     start_edge_covered, end_edge_covered = edge_cues_are_covered(
         anchors, len(cues)
     )
@@ -1440,3 +1611,134 @@ def main() -> int:
             print("Subtitle unchanged: confidence gate rejected the timing model.", flush=True)
             return 2
     return 0
+
+
+MEDIA_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".mpg", ".mpeg"}
+SUBTITLE_TAGS = {"default", "forced", "sdh", "cc", "hi"}
+LANGUAGE_TAG_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z]{2})?$", re.IGNORECASE)
+
+
+def subtitle_media_stem(path: Path) -> str:
+    """Map ``Film.en.forced.srt`` to the likely media stem ``Film``."""
+    stem = path.stem
+    while "." in stem:
+        base, tag = stem.rsplit(".", 1)
+        if tag.casefold() in SUBTITLE_TAGS or LANGUAGE_TAG_RE.fullmatch(tag):
+            stem = base
+        else:
+            break
+    return stem.casefold()
+
+
+def find_batch_pairs(
+    directory: Path, recursive: bool = False
+) -> tuple[list[tuple[Path, Path]], list[tuple[Path, str]]]:
+    """Pair SRTs with one media file in the same directory, never by order."""
+    files = directory.rglob("*") if recursive else directory.glob("*")
+    media_by_key: dict[tuple[Path, str], list[Path]] = {}
+    subtitles: list[Path] = []
+    for path in files:
+        if not path.is_file():
+            continue
+        suffix = path.suffix.casefold()
+        if suffix in MEDIA_EXTENSIONS:
+            media_by_key.setdefault((path.parent, path.stem.casefold()), []).append(path)
+        elif suffix == ".srt":
+            subtitles.append(path)
+    pairs: list[tuple[Path, Path]] = []
+    skipped: list[tuple[Path, str]] = []
+    for subtitle in sorted(subtitles):
+        candidates = media_by_key.get(
+            (subtitle.parent, subtitle_media_stem(subtitle)), []
+        )
+        if len(candidates) == 1:
+            pairs.append((candidates[0], subtitle))
+        elif not candidates:
+            skipped.append((subtitle, "no same-directory media file with a matching basename"))
+        else:
+            names = ", ".join(path.name for path in sorted(candidates))
+            skipped.append((subtitle, f"ambiguous media files: {names}"))
+    return pairs, skipped
+
+
+def batch_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="cuesync batch",
+        description="Synchronize unambiguously paired SRT files in a directory.",
+    )
+    parser.add_argument("directory", type=Path)
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="transactionally replace each source subtitle after validation",
+    )
+    parser.add_argument("--recursive", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="list pairs without changing files")
+    parser.add_argument("--audio-stream", type=int)
+    parser.add_argument("--audio-language")
+    parser.add_argument("--model", default="base.en")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--language", default="en")
+    parser.add_argument("--compute-type", default="int8")
+    parser.add_argument("--model-dir", type=Path)
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--report-dir", type=Path)
+    parser.add_argument("--review-dir", type=Path)
+    args = parser.parse_args(argv)
+    if not args.directory.is_dir():
+        parser.error(f"directory does not exist: {args.directory}")
+    if not args.in_place and not args.dry_run:
+        parser.error("batch runs require --in-place, or use --dry-run")
+
+    pairs, skipped = find_batch_pairs(args.directory, args.recursive)
+    for media, subtitle in pairs:
+        print(f"PAIR  {media}  <->  {subtitle}")
+    for subtitle, reason in skipped:
+        print(f"SKIP  {subtitle}: {reason}", file=sys.stderr)
+    if args.dry_run:
+        print(f"Dry run: {len(pairs)} pair(s), {len(skipped)} skipped.")
+        return 2 if skipped else 0
+    if args.report_dir:
+        args.report_dir.mkdir(parents=True, exist_ok=True)
+    if args.review_dir:
+        args.review_dir.mkdir(parents=True, exist_ok=True)
+
+    failures = 0
+    for index, (media, subtitle) in enumerate(pairs, 1):
+        print(f"\n[{index}/{len(pairs)}] {subtitle.name}", flush=True)
+        forwarded = [
+            str(media), str(subtitle), "--in-place",
+            "--model", args.model,
+            "--device", args.device,
+            "--language", args.language,
+            "--compute-type", args.compute_type,
+            "--threads", str(args.threads),
+        ]
+        if args.audio_stream is not None:
+            forwarded.extend(["--audio-stream", str(args.audio_stream)])
+        if args.audio_language:
+            forwarded.extend(["--audio-language", args.audio_language])
+        if args.model_dir:
+            forwarded.extend(["--model-dir", str(args.model_dir)])
+        if args.report_dir:
+            forwarded.extend(["--report", str(args.report_dir / f"{subtitle.name}.cuesync.json")])
+        if args.review_dir:
+            forwarded.extend(["--review", str(args.review_dir / f"{subtitle.name}.cuesync.html")])
+        try:
+            if sync_main(forwarded) != 0:
+                failures += 1
+        except Exception as error:
+            failures += 1
+            print(f"FAILED {subtitle}: {error}", file=sys.stderr)
+    print(
+        f"Batch complete: {len(pairs) - failures}/{len(pairs)} synchronized; "
+        f"{failures} failed; {len(skipped)} skipped."
+    )
+    return 2 if failures or skipped else 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "batch":
+        return batch_main(argv[1:])
+    return sync_main(argv)

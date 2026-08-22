@@ -70,6 +70,63 @@ Replace the source subtitle after transactional validation:
 cuesync "/path/to/video.mkv" "/path/to/subtitles.srt" --in-place
 ```
 
+### Choose the dialogue track
+
+CueSync automatically prefers the media's default audio stream. For a
+multi-audio release, select the zero-based audio-stream ordinal explicitly:
+
+```bash
+cuesync video.mkv subtitles.srt --in-place --audio-stream 1
+```
+
+Or select the default stream tagged with a language. CueSync stops with a
+clear error if that language is absent instead of silently using another track:
+
+```bash
+cuesync video.mkv subtitles.srt --in-place --audio-language en
+```
+
+The selected stream, its FFmpeg index, language tag, and title are printed and
+included in reports.
+
+### Review a result
+
+`--review` writes a self-contained HTML page that can be opened locally. It
+shows accepted and rejected probes, recognized text, matched cue ranges,
+offsets, confidence gates, and any piecewise corrections. It is written even
+when CueSync safely rejects a candidate.
+
+```bash
+cuesync video.mkv subtitles.srt --output subtitles.synced.srt \
+  --review cuesync-review.html
+```
+
+### Synchronize a folder
+
+Batch mode pairs each SRT with exactly one same-directory media file by
+basename. It recognizes common trailing tags such as `.en`, `.forced`, and
+`.sdh`. Ambiguous or unmatched subtitles are skipped and reported; CueSync
+never pairs by directory ordering.
+
+Preview the pairs first:
+
+```bash
+cuesync batch /path/to/season --dry-run
+```
+
+Then run the safe, sequential in-place workflow. Optional reports and reviews
+are kept outside the media directory:
+
+```bash
+cuesync batch /path/to/season --in-place \
+  --audio-language en \
+  --report-dir /path/to/cuesync-reports \
+  --review-dir /path/to/cuesync-reviews
+```
+
+Use `--recursive` to include subdirectories. Batch processing is intentionally
+sequential so multiple transcription jobs do not compete for CPU or memory.
+
 On Windows, the same command can use Windows paths:
 
 ```powershell
@@ -110,8 +167,11 @@ Useful runtime options include:
 - `--device cpu|cuda`: inference device; defaults to `cpu`.
 - `--compute-type TYPE`: faster-whisper compute type; defaults to `int8`.
 - `--threads N`: CPU inference threads; defaults to `2`.
+- `--audio-stream N`: explicit zero-based audio stream ordinal.
+- `--audio-language CODE`: require a matching audio language tag.
 - `--model-dir DIRECTORY`: optional model download/cache directory.
 - `--report FILE`: optional JSON diagnostics report.
+- `--review FILE`: optional self-contained HTML diagnostic review.
 
 Run `cuesync --help` for all tuning and sampling options.
 

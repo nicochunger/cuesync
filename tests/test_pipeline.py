@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cuesync import (
+    AudioStream,
     Anchor,
     CueObservation,
     LocalMatch,
@@ -27,6 +28,11 @@ from cuesync import (
     render_srt,
     reusable_anchors,
     sampling_is_dense_enough,
+)
+from cuesync.engine import (
+    choose_audio_stream,
+    find_batch_pairs,
+    render_review_html,
 )
 from cuesync.transcription import FasterWhisperTranscriber, canonicalize_faster_segments
 
@@ -117,6 +123,70 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(calls[0][0], "base.en")
         self.assertEqual(calls[0][1]["device"], "cpu")
         self.assertNotIn("download_root", calls[0][1])
+
+
+class AudioSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.streams = [
+            AudioStream(0, 1, "de", "German", 6, "5.1", False),
+            AudioStream(1, 2, "eng", "English", 2, "stereo", True),
+        ]
+
+    def test_prefers_default_stream_when_not_constrained(self):
+        self.assertEqual(choose_audio_stream(self.streams).ordinal, 1)
+
+    def test_selects_requested_language(self):
+        self.assertEqual(
+            choose_audio_stream(self.streams, language="de").ordinal, 0
+        )
+
+    def test_matches_two_and_three_letter_language_tags(self):
+        self.assertEqual(
+            choose_audio_stream(self.streams, language="en").ordinal, 1
+        )
+
+    def test_explicit_stream_overrides_language(self):
+        self.assertEqual(
+            choose_audio_stream(self.streams, ordinal=0, language="en").ordinal,
+            0,
+        )
+
+    def test_rejects_missing_language(self):
+        with self.assertRaisesRegex(ValueError, "available: de, eng"):
+            choose_audio_stream(self.streams, language="fr")
+
+
+class BatchTests(unittest.TestCase):
+    def test_pairs_language_tagged_srt_and_skips_ambiguous_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Film.mkv").write_bytes(b"")
+            (root / "Film.en.forced.srt").write_text("", encoding="utf-8")
+            (root / "Other.mkv").write_bytes(b"")
+            (root / "Other.mp4").write_bytes(b"")
+            (root / "Other.en.srt").write_text("", encoding="utf-8")
+            (root / "Missing.en.srt").write_text("", encoding="utf-8")
+            pairs, skipped = find_batch_pairs(root)
+        self.assertEqual(
+            [(media.name, subtitle.name) for media, subtitle in pairs],
+            [("Film.mkv", "Film.en.forced.srt")],
+        )
+        self.assertEqual(len(skipped), 2)
+        self.assertTrue(any("ambiguous" in reason for _, reason in skipped))
+
+    def test_review_html_includes_probe_status_and_transcript_escaped(self):
+        payload = {
+            "media": "video.mkv", "subtitle": "input.srt",
+            "audio_stream": {"ordinal": 0, "index": 1, "language": "en"},
+            "anchors": [{"sample_start": 0.0, "sample_end": 45.0, "first_cue": "1", "last_cue": "3", "offset": 0.2, "exact_matches": 12, "query_coverage": 0.8, "accepted": True, "rejection_reason": None, "transcript": "<unsafe>"}],
+            "timing_model": {"kind": "constant", "safe": True, "max_residual": 0.1},
+            "piecewise_model": {"safe": True, "max_boundary_gap_cues": 0, "segments": [{"start_cue_index": 0, "end_cue_index": 3, "offset": 0.2, "scale": 1.0, "observations": 10, "p90_residual": 0.1}]},
+            "sampling_dense_enough": True,
+            "semantic_edge_coverage": {"start": True, "end": True},
+        }
+        review = render_review_html(payload, "constant")
+        self.assertIn("Accepted", review)
+        self.assertIn("&lt;unsafe&gt;", review)
 
 
 class AlignmentTests(unittest.TestCase):

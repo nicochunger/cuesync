@@ -1,9 +1,11 @@
 """CueSync: adaptive subtitle synchronization using sampled Whisper anchors."""
 
 from .engine import (
+    choose_audio_stream,
     default_sample_starts,
     edge_cues_are_covered,
     find_discontinuities,
+    find_batch_pairs,
     fit_piecewise_model,
     fit_timing_model,
     install_in_place,
@@ -12,11 +14,13 @@ from .engine import (
     parse_srt,
     propose_auto_probes,
     render_piecewise_srt,
+    render_review_html,
     render_srt,
     reusable_anchors,
     sampling_is_dense_enough,
 )
 from .models import (
+    AudioStream,
     Anchor,
     Cue,
     CueObservation,
@@ -31,6 +35,8 @@ from .models import (
 
 __all__ = [
     "Anchor",
+    "AudioStream",
+    "choose_audio_stream",
     "Cue",
     "CueObservation",
     "Discontinuity",
@@ -43,6 +49,7 @@ __all__ = [
     "default_sample_starts",
     "edge_cues_are_covered",
     "find_discontinuities",
+    "find_batch_pairs",
     "fit_piecewise_model",
     "fit_timing_model",
     "install_in_place",
@@ -51,6 +58,7 @@ __all__ = [
     "parse_srt",
     "propose_auto_probes",
     "render_piecewise_srt",
+    "render_review_html",
     "render_srt",
     "reusable_anchors",
     "sampling_is_dense_enough",
