@@ -7,40 +7,9 @@ from typing import Iterable, Protocol
 
 
 class Transcriber(Protocol):
-    backend: str
     compute_type: str
 
     def transcribe(self, audio: Path) -> dict: ...
-
-
-class OpenAIWhisperTranscriber:
-    backend = "openai-whisper"
-    compute_type = "float32"
-
-    def __init__(self, model_name: str, model_dir: Path, threads: int) -> None:
-        import torch
-        import whisper
-
-        torch.set_num_threads(threads)
-        torch.backends.nnpack.set_flags(False)
-        self.model = whisper.load_model(
-            model_name,
-            device="cpu",
-            download_root=str(model_dir),
-        )
-
-    def transcribe(self, audio: Path) -> dict:
-        return self.model.transcribe(
-            str(audio),
-            language="en",
-            task="transcribe",
-            word_timestamps=True,
-            fp16=False,
-            verbose=False,
-            temperature=0,
-            beam_size=5,
-            condition_on_previous_text=False,
-        )
 
 
 def canonicalize_faster_segments(segments: Iterable[object]) -> dict:
@@ -74,8 +43,6 @@ def canonicalize_faster_segments(segments: Iterable[object]) -> dict:
 
 
 class FasterWhisperTranscriber:
-    backend = "faster-whisper"
-
     def __init__(
         self,
         model_name: str,
@@ -110,16 +77,9 @@ class FasterWhisperTranscriber:
 
 
 def load_transcriber(
-    backend: str,
     model_name: str,
     model_dir: Path,
     threads: int,
     compute_type: str,
 ) -> Transcriber:
-    if backend == "openai-whisper":
-        return OpenAIWhisperTranscriber(model_name, model_dir, threads)
-    if backend == "faster-whisper":
-        return FasterWhisperTranscriber(
-            model_name, model_dir, threads, compute_type
-        )
-    raise ValueError(f"Unsupported transcription backend: {backend}")
+    return FasterWhisperTranscriber(model_name, model_dir, threads, compute_type)

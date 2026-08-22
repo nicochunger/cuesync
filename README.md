@@ -3,11 +3,11 @@
 `cuesync` checks subtitle timing against real dialogue without
 transcribing an entire episode.
 
-The default backend is OpenAI Whisper. The optional faster-whisper backend
-uses the same model family through CTranslate2 and defaults to INT8 on CPU:
+CueSync uses faster-whisper through CTranslate2, with `base.en` and INT8 CPU
+inference by default:
 
 ```bash
-cuesync ... --backend faster-whisper --compute-type int8
+cuesync ... --compute-type int8
 ```
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the first full-episode CPU comparison.
@@ -59,9 +59,10 @@ subtitle changed, preventing cached offsets from being applied twice.
 
 ## Installation
 
-The command needs Python 3.10+, FFmpeg/ffprobe, PyTorch, and OpenAI Whisper. For
-the Jellyfin workspace, install this checkout into the existing Whisper virtual
-environment without downloading replacement dependencies:
+The command needs Python 3.10+ and FFmpeg/ffprobe. Its Python ASR dependency is
+faster-whisper. For the Jellyfin workspace, install this checkout into the
+existing CueSync virtual environment without downloading replacement
+dependencies:
 
 ```bash
 /root/projects/jellyfin/venv/bin/pip install \

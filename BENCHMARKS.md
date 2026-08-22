@@ -40,6 +40,5 @@ three probes in a later region. Neither run wrote a candidate because the
 automatic probe budget ended without trustworthy coverage of the last SRT
 edge. This was a confidence-gate result, not a transcription failure.
 
-Conclusion: faster-whisper `base.en` INT8 is a strong candidate for the default
-CPU backend. It remains selectable rather than default until it has been
-validated on additional episodes and timing-boundary patterns.
+Conclusion: faster-whisper `base.en` INT8 is CueSync's sole transcription
+backend. The OpenAI Whisper implementation was removed after this benchmark.

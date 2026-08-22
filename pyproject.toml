@@ -11,8 +11,6 @@ requires-python = ">=3.10"
 authors = [{name = "Jellyfin maintenance"}]
 dependencies = [
   "faster-whisper>=1.2,<2",
-  "openai-whisper",
-  "torch",
 ]
 
 [project.scripts]

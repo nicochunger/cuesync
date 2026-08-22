@@ -879,7 +879,6 @@ def report_payload(
     subtitle: Path,
     duration: float,
     model_name: str,
-    transcription_backend: str,
     compute_type: str,
     window: float,
     lead_seconds: float,
@@ -903,7 +902,7 @@ def report_payload(
         "subtitle_sha256": hashlib.sha256(subtitle.read_bytes()).hexdigest(),
         "duration": duration,
         "whisper_model": model_name,
-        "transcription_backend": transcription_backend,
+        "transcription_backend": "faster-whisper",
         "compute_type": compute_type,
         "sample_window_seconds": window,
         "subtitle_lead_seconds": lead_seconds,
@@ -1124,15 +1123,9 @@ def main() -> int:
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--model", default="base.en")
     parser.add_argument(
-        "--backend",
-        choices=("openai-whisper", "faster-whisper"),
-        default="openai-whisper",
-        help="speech transcription runtime (default: openai-whisper)",
-    )
-    parser.add_argument(
         "--compute-type",
         default="int8",
-        help="faster-whisper CPU compute type (default: int8)",
+        help="CPU compute type (default: int8)",
     )
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--window", type=float, default=45.0)
@@ -1207,16 +1200,12 @@ def main() -> int:
 
     transcriber = None
     if starts:
-        effective_compute_type = (
-            "float32" if args.backend == "openai-whisper" else args.compute_type
-        )
         print(
-            f"Loading {args.model} via {args.backend} on CPU "
-            f"({effective_compute_type})...",
+            f"Loading {args.model} via faster-whisper on CPU "
+            f"({args.compute_type})...",
             flush=True,
         )
         transcriber = load_transcriber(
-            args.backend,
             args.model,
             args.model_dir,
             args.threads,
@@ -1323,8 +1312,7 @@ def main() -> int:
         args.subtitle,
         duration,
         args.model,
-        args.backend,
-        "float32" if args.backend == "openai-whisper" else args.compute_type,
+        args.compute_type,
         args.window,
         args.lead_ms / 1000,
         anchors,
