@@ -55,7 +55,7 @@ the Jellyfin workspace, install this checkout into the existing Whisper virtual
 environment without downloading replacement dependencies:
 
 ```bash
-/root/projects/jellyfin/stable-ts-venv/bin/pip install \
+/root/projects/jellyfin/venv/bin/pip install \
   --no-deps --no-build-isolation -e \
   /root/projects/jellyfin/cuesync
 ```
@@ -66,7 +66,7 @@ Example:
 
 ```bash
 env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 nice -n 15 \
-  /root/projects/jellyfin/stable-ts-venv/bin/cuesync \
+  /root/projects/jellyfin/venv/bin/cuesync \
   '/path/to/episode.mkv' '/path/to/episode.en.srt' \
   --model-dir /root/projects/jellyfin/stable-ts-models \
   --report /tmp/episode.cuesync.json \
