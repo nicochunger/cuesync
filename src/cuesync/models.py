@@ -28,6 +28,18 @@ class AudioStream:
 
 
 @dataclass
+class SubtitleDocument:
+    """A subtitle format plus the data needed to preserve its non-timing text."""
+
+    format: str
+    cues: list[Cue]
+    template_lines: list[str]
+    cue_records: list[object]
+    signatures: list[str]
+    document_signature: str = ""
+
+
+@dataclass
 class SubtitleWord:
     token: str
     cue_index: int

@@ -1,6 +1,7 @@
 # CueSync
 
-CueSync synchronizes existing SRT subtitles to their matching video or audio.
+CueSync synchronizes existing SRT, WebVTT, ASS, and SSA subtitles to their
+matching video or audio.
 It samples short sections of the media, transcribes them locally with
 faster-whisper, aligns the recognized words to the subtitle text, and adjusts
 the cue timestamps.
@@ -70,6 +71,24 @@ Replace the source subtitle after transactional validation:
 cuesync "/path/to/video.mkv" "/path/to/subtitles.srt" --in-place
 ```
 
+CueSync preserves the subtitle's original format. For ASS/SSA it keeps script
+metadata, styles, dialogue fields, and override tags; for WebVTT it keeps
+headers, notes, cue identifiers, and settings. Only cue timing fields change.
+
+### Check compatibility first
+
+Use the read-only preflight command before a long run, particularly when a
+file has multiple audio tracks or came from an unfamiliar source:
+
+```bash
+cuesync inspect video.mkv subtitles.ass --audio-language en
+```
+
+It verifies that FFmpeg and ffprobe are available, reads the media duration and
+audio streams, confirms the selected track, parses the subtitle and counts its
+alignable words, and checks whether the chosen device and compute type are
+supported. It makes no changes to either file.
+
 ### Choose the dialogue track
 
 CueSync automatically prefers the media's default audio stream. For a
@@ -103,7 +122,7 @@ cuesync video.mkv subtitles.srt --output subtitles.synced.srt \
 
 ### Synchronize a folder
 
-Batch mode pairs each SRT with exactly one same-directory media file by
+Batch mode pairs each supported subtitle with exactly one same-directory media file by
 basename. It recognizes common trailing tags such as `.en`, `.forced`, and
 `.sdh`. Ambiguous or unmatched subtitles are skipped and reported; CueSync
 never pairs by directory ordering.
@@ -172,6 +191,9 @@ Useful runtime options include:
 - `--model-dir DIRECTORY`: optional model download/cache directory.
 - `--report FILE`: optional JSON diagnostics report.
 - `--review FILE`: optional self-contained HTML diagnostic review.
+
+Supported input and output formats are `.srt`, `.vtt`, `.ass`, and `.ssa`.
+All retain their original extension and non-timing content.
 
 Run `cuesync --help` for all tuning and sampling options.
 

@@ -37,9 +37,11 @@ from .models import (
     PiecewiseModel,
     PiecewiseSegment,
     SubtitleWord,
+    SubtitleDocument,
     TimingModel,
     TranscriptWord,
 )
+from .subtitles import parse_subtitle, render_subtitle
 from .transcription import load_transcriber
 
 
@@ -77,36 +79,19 @@ def format_time(seconds: float) -> str:
 
 
 def parse_srt(path: Path) -> list[Cue]:
-    text = path.read_text(encoding="utf-8-sig")
-    blocks = re.split(r"\r?\n\s*\r?\n+", text.strip())
-    cues: list[Cue] = []
-    for block_position, block in enumerate(blocks, 1):
-        lines = block.splitlines()
-        if len(lines) < 3:
-            raise ValueError(f"Malformed SRT block {block_position}: fewer than 3 lines")
-        match = TIMING_RE.match(lines[1])
-        if not match:
-            raise ValueError(f"Malformed timing in SRT block {block_position}: {lines[1]!r}")
-        cues.append(
-            Cue(
-                number=lines[0],
-                start=parse_time(match.groups()[0:4]),
-                end=parse_time(match.groups()[4:8]),
-                suffix=match.group(9),
-                lines=lines[2:],
-            )
-        )
-    if not cues:
-        raise ValueError("Subtitle contains no cues")
-    return cues
+    document = parse_subtitle(path)
+    if document.format != "srt":
+        raise ValueError("Expected an SRT subtitle")
+    return document.cues
 
 
 def clean_caption_text(lines: Sequence[str]) -> str:
     text = " ".join(lines)
     text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    text = re.sub(r"\{[^}]*\}", " ", text)
     text = re.sub(r"\[[^\]]*]", " ", text)
     text = SOUND_PAREN_RE.sub(" ", text)
-    return text.replace("*", " ")
+    return text.replace("\\N", " ").replace("\\n", " ").replace("*", " ")
 
 
 def normalize_tokens(text: str) -> list[str]:
@@ -721,18 +706,29 @@ def render_piecewise_srt(cues: Sequence[Cue], model: PiecewiseModel) -> str:
 
 
 def validate_candidate_text(
-    original_cues: Sequence[Cue], candidate_path: Path, media_duration: float
+    original: Sequence[Cue] | SubtitleDocument,
+    candidate_path: Path,
+    media_duration: float,
 ) -> list[Cue]:
-    candidate_cues = parse_srt(candidate_path)
-    if len(candidate_cues) != len(original_cues):
+    original_document = (
+        original
+        if isinstance(original, SubtitleDocument)
+        else SubtitleDocument(
+            "srt", list(original), [], [],
+            ["\0".join([cue.number, cue.suffix, *cue.lines]) for cue in original],
+            "\n".join("\0".join([cue.number, cue.suffix, *cue.lines]) for cue in original),
+        )
+    )
+    candidate_document = parse_subtitle(candidate_path)
+    candidate_cues = candidate_document.cues
+    if candidate_document.format != original_document.format:
+        raise ValueError("candidate subtitle format changed")
+    if len(candidate_cues) != len(original_document.cues):
         raise ValueError("candidate cue count changed")
-    original_content = [
-        (cue.number, cue.suffix, cue.lines) for cue in original_cues
-    ]
-    candidate_content = [
-        (cue.number, cue.suffix, cue.lines) for cue in candidate_cues
-    ]
-    if candidate_content != original_content:
+    if (
+        candidate_document.signatures != original_document.signatures
+        or candidate_document.document_signature != original_document.document_signature
+    ):
         raise ValueError("candidate changed subtitle text or cue identifiers")
     for index, cue in enumerate(candidate_cues):
         if cue.start < 0 or cue.end <= cue.start or cue.end > media_duration + 0.5:
@@ -744,7 +740,7 @@ def validate_candidate_text(
 
 def install_in_place(
     subtitle: Path,
-    original_cues: Sequence[Cue],
+    original: Sequence[Cue] | SubtitleDocument,
     candidate_text: str,
     media_duration: float,
 ) -> None:
@@ -757,9 +753,9 @@ def install_in_place(
         try:
             staging.write_text(candidate_text, encoding="utf-8")
             os.chmod(staging, original_mode)
-            validate_candidate_text(original_cues, staging, media_duration)
+            validate_candidate_text(original, staging, media_duration)
             os.replace(staging, subtitle)
-            validate_candidate_text(original_cues, subtitle, media_duration)
+            validate_candidate_text(original, subtitle, media_duration)
         except Exception:
             staging.unlink(missing_ok=True)
             shutil.copy2(backup, subtitle)
@@ -787,6 +783,42 @@ def render_srt(cues: Sequence[Cue], model: TimingModel) -> str:
             )
         )
     return "\n\n".join(blocks) + "\n"
+
+
+def render_document(document: SubtitleDocument, model: TimingModel) -> str:
+    if not model.safe:
+        raise ValueError("Cannot render an unsafe timing model")
+    times = [
+        (cue.start * model.scale + model.intercept, cue.end * model.scale + model.intercept)
+        for cue in document.cues
+    ]
+    for cue, (start, end) in zip(document.cues, times):
+        if start < 0 or end <= start:
+            raise ValueError(f"Invalid transformed timing for cue {cue.number}")
+    return render_subtitle(document, times)
+
+
+def render_piecewise_document(
+    document: SubtitleDocument, model: PiecewiseModel
+) -> str:
+    if not model.safe:
+        raise ValueError("Cannot render an unsafe piecewise model")
+    times: list[tuple[float, float]] = []
+    previous_end = -1.0
+    segment_index = 0
+    for cue_index, cue in enumerate(document.cues):
+        while cue_index > model.segments[segment_index].end_cue_index:
+            segment_index += 1
+        segment = model.segments[segment_index]
+        start = cue.start * segment.scale + segment.offset
+        end = cue.end * segment.scale + segment.offset
+        if start < 0 or end <= start:
+            raise ValueError(f"Invalid transformed timing for cue {cue.number}")
+        if previous_end >= 0 and start < previous_end - 2.0:
+            raise ValueError(f"Piecewise shift creates a large overlap at cue {cue.number}")
+        previous_end = end
+        times.append((start, end))
+    return render_subtitle(document, times)
 
 
 def audio_streams(path: Path) -> tuple[float, list[AudioStream]]:
@@ -1360,7 +1392,8 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
         if review_path in protected_paths:
             parser.error("--review must be different from all input, output, and report files")
 
-    cues = parse_srt(args.subtitle)
+    document = parse_subtitle(args.subtitle)
+    cues = document.cues
     subtitle_words = subtitle_word_stream(cues)
     subtitle_tokens = [word.token for word in subtitle_words]
     duration, selected_audio = probe_media(
@@ -1506,13 +1539,13 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
     if dense:
         try:
             if piecewise_model.safe and len(piecewise_model.segments) > 1:
-                candidate_text = render_piecewise_srt(cues, piecewise_model)
+                candidate_text = render_piecewise_document(document, piecewise_model)
                 candidate_kind = "piecewise"
             elif timing_model.safe:
-                candidate_text = render_srt(cues, timing_model)
+                candidate_text = render_document(document, timing_model)
                 candidate_kind = timing_model.kind
             elif piecewise_model.safe:
-                candidate_text = render_piecewise_srt(cues, piecewise_model)
+                candidate_text = render_piecewise_document(document, piecewise_model)
                 candidate_kind = piecewise_model.kind
         except ValueError as error:
             piecewise_model.safe = False
@@ -1605,7 +1638,7 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
             return 2
     elif args.in_place:
         if candidate_text is not None:
-            install_in_place(args.subtitle, cues, candidate_text, duration)
+            install_in_place(args.subtitle, document, candidate_text, duration)
             print(f"Installed and post-validated: {args.subtitle}", flush=True)
         else:
             print("Subtitle unchanged: confidence gate rejected the timing model.", flush=True)
@@ -1614,6 +1647,7 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
 
 
 MEDIA_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".mpg", ".mpeg"}
+SUBTITLE_EXTENSIONS = {".srt", ".vtt", ".ass", ".ssa"}
 SUBTITLE_TAGS = {"default", "forced", "sdh", "cc", "hi"}
 LANGUAGE_TAG_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z]{2})?$", re.IGNORECASE)
 
@@ -1643,7 +1677,7 @@ def find_batch_pairs(
         suffix = path.suffix.casefold()
         if suffix in MEDIA_EXTENSIONS:
             media_by_key.setdefault((path.parent, path.stem.casefold()), []).append(path)
-        elif suffix == ".srt":
+        elif suffix in SUBTITLE_EXTENSIONS:
             subtitles.append(path)
     pairs: list[tuple[Path, Path]] = []
     skipped: list[tuple[Path, str]] = []
@@ -1737,8 +1771,114 @@ def batch_main(argv: Sequence[str]) -> int:
     return 2 if failures or skipped else 0
 
 
+def preflight(
+    media: Path,
+    subtitle: Path | None = None,
+    audio_stream: int | None = None,
+    audio_language: str | None = None,
+    device: str = "cpu",
+    compute_type: str = "int8",
+) -> tuple[bool, list[str]]:
+    """Run read-only dependency, media, subtitle, and inference checks."""
+    messages: list[str] = []
+    ok = True
+    for command in ("ffprobe", "ffmpeg"):
+        if shutil.which(command):
+            messages.append(f"OK   {command} is available")
+        else:
+            ok = False
+            messages.append(f"FAIL {command} is not on PATH")
+    if not media.is_file():
+        return False, [*messages, f"FAIL media file does not exist: {media}"]
+    if shutil.which("ffprobe"):
+        try:
+            duration, streams = audio_streams(media)
+            selected = choose_audio_stream(streams, audio_stream, audio_language)
+            messages.append(f"OK   media duration: {duration:.3f}s")
+            for stream in streams:
+                marker = " selected" if stream == selected else ""
+                messages.append(
+                    f"INFO audio {stream.ordinal}: index={stream.index}, "
+                    f"language={stream.language or 'und'}, channels={stream.channels or '?'}, "
+                    f"layout={stream.channel_layout or 'unknown'}, "
+                    f"title={stream.title or 'untitled'}{marker}"
+                )
+        except (ValueError, subprocess.SubprocessError, json.JSONDecodeError) as error:
+            ok = False
+            messages.append(f"FAIL cannot inspect media audio: {error}")
+    if subtitle:
+        if not subtitle.is_file():
+            ok = False
+            messages.append(f"FAIL subtitle file does not exist: {subtitle}")
+        else:
+            try:
+                document = parse_subtitle(subtitle)
+                words = subtitle_word_stream(document.cues)
+                messages.append(
+                    f"OK   {document.format.upper()} subtitle: {len(document.cues)} cues, "
+                    f"{len(words)} alignable words"
+                )
+            except (UnicodeDecodeError, ValueError) as error:
+                ok = False
+                messages.append(f"FAIL cannot parse subtitle: {error}")
+    if device not in {"cpu", "cuda"}:
+        ok = False
+        messages.append(f"FAIL unsupported device {device!r}; use cpu or cuda")
+    else:
+        try:
+            import ctranslate2
+
+            supported = set(ctranslate2.get_supported_compute_types(device))
+            if compute_type not in supported:
+                ok = False
+                messages.append(
+                    f"FAIL compute type {compute_type!r} is not supported on {device}; "
+                    f"available: {', '.join(sorted(supported))}"
+                )
+            elif device == "cuda" and ctranslate2.get_cuda_device_count() < 1:
+                ok = False
+                messages.append("FAIL device cuda was requested but no CUDA device is available")
+            else:
+                messages.append(f"OK   {device} supports compute type {compute_type}")
+        except ImportError:
+            ok = False
+            messages.append("FAIL CTranslate2 is not installed; install CueSync dependencies")
+        except Exception as error:
+            ok = False
+            messages.append(f"FAIL cannot verify {device} inference support: {error}")
+    return ok, messages
+
+
+def inspect_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="cuesync inspect",
+        description="Read-only media and subtitle compatibility checks.",
+    )
+    parser.add_argument("media", type=Path)
+    parser.add_argument("subtitle", type=Path, nargs="?")
+    parser.add_argument("--audio-stream", type=int)
+    parser.add_argument("--audio-language")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--compute-type", default="int8")
+    args = parser.parse_args(argv)
+    ok, messages = preflight(
+        args.media,
+        args.subtitle,
+        args.audio_stream,
+        args.audio_language,
+        args.device,
+        args.compute_type,
+    )
+    print("CueSync preflight: " + ("PASS" if ok else "FAIL"))
+    for message in messages:
+        print(message)
+    return 0 if ok else 2
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if argv and argv[0] == "batch":
         return batch_main(argv[1:])
+    if argv and argv[0] == "inspect":
+        return inspect_main(argv[1:])
     return sync_main(argv)

@@ -23,6 +23,7 @@ from cuesync import (
     normalize_tokens,
     install_in_place,
     parse_srt,
+    preflight,
     propose_auto_probes,
     render_piecewise_srt,
     render_srt,
@@ -33,7 +34,9 @@ from cuesync.engine import (
     choose_audio_stream,
     find_batch_pairs,
     render_review_html,
+    validate_candidate_text,
 )
+from cuesync.subtitles import parse_subtitle, render_subtitle
 from cuesync.transcription import FasterWhisperTranscriber, canonicalize_faster_segments
 
 
@@ -187,6 +190,68 @@ class BatchTests(unittest.TestCase):
         review = render_review_html(payload, "constant")
         self.assertIn("Accepted", review)
         self.assertIn("&lt;unsafe&gt;", review)
+
+
+class SubtitleFormatTests(unittest.TestCase):
+    def _render_and_validate(self, name: str, content: str, expected: str):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / name
+            candidate = Path(directory) / f"synced-{name}"
+            source.write_text(content, encoding="utf-8")
+            document = parse_subtitle(source)
+            candidate.write_text(
+                render_subtitle(document, [(cue.start - 0.5, cue.end - 0.5) for cue in document.cues]),
+                encoding="utf-8",
+            )
+            validate_candidate_text(document, candidate, media_duration=30)
+            rendered = candidate.read_text(encoding="utf-8")
+        self.assertIn(expected, rendered)
+
+    def test_vtt_preserves_headers_identifiers_settings_and_text(self):
+        self._render_and_validate(
+            "input.vtt",
+            "WEBVTT\n\nNOTE preserved\n\nchapter-1\n00:00:10.000 --> 00:00:11.000 align:start\n<i>Hello</i>\n",
+            "chapter-1\n00:00:09.500 --> 00:00:10.500 align:start\n<i>Hello</i>",
+        )
+
+    def test_validation_rejects_changed_vtt_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.vtt"
+            candidate = Path(directory) / "candidate.vtt"
+            source.write_text(
+                "WEBVTT\n\nNOTE original\n\n00:00:01.000 --> 00:00:02.000\nHello\n",
+                encoding="utf-8",
+            )
+            document = parse_subtitle(source)
+            candidate.write_text(
+                "WEBVTT\n\nNOTE changed\n\n00:00:00.500 --> 00:00:01.500\nHello\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "changed subtitle text"):
+                validate_candidate_text(document, candidate, media_duration=30)
+
+    def test_ass_preserves_style_fields_and_override_tags(self):
+        self._render_and_validate(
+            "input.ass",
+            "[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:10.00,0:00:11.00,Main,Alex,0,0,0,,{\\i1}Hello, world!{\\i0}\n",
+            "Dialogue: 0,0:00:09.50,0:00:10.50,Main,Alex,0,0,0,,{\\i1}Hello, world!{\\i0}",
+        )
+
+    def test_ssa_extension_uses_ass_events_parser(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.ssa"
+            path.write_text(
+                "[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(parse_subtitle(path).format, "ass")
+
+
+class PreflightTests(unittest.TestCase):
+    def test_missing_media_is_reported_without_touching_files(self):
+        ok, messages = preflight(Path("does-not-exist.mkv"))
+        self.assertFalse(ok)
+        self.assertTrue(any("does not exist" in message for message in messages))
 
 
 class AlignmentTests(unittest.TestCase):

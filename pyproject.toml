@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuesync"
-version = "0.2.0"
-description = "Synchronize SRT subtitles from sampled speech-to-text anchors"
+version = "0.3.0"
+description = "Synchronize subtitle files from sampled speech-to-text anchors"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{name = "CueSync contributors"}]
