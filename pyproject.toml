@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sampled-whisper-sync"
+version = "0.1.0"
+description = "Sampled, text-aware subtitle synchronization using local Whisper"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "Jellyfin maintenance"}]
+dependencies = [
+  "openai-whisper",
+  "torch",
+]
+
+[project.scripts]
+sampled-whisper-sync = "sampled_whisper_sync.engine:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

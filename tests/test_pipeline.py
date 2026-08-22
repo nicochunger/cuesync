@@ -1,0 +1,382 @@
+import tempfile
+import unittest
+import json
+import hashlib
+from pathlib import Path
+
+from sampled_whisper_sync import (
+    Anchor,
+    CueObservation,
+    LocalMatch,
+    PiecewiseModel,
+    PiecewiseSegment,
+    TranscriptWord,
+    fit_piecewise_model,
+    fit_timing_model,
+    default_sample_starts,
+    find_discontinuities,
+    local_align,
+    normalize_tokens,
+    install_in_place,
+    parse_srt,
+    propose_auto_probes,
+    render_piecewise_srt,
+    render_srt,
+    reusable_anchors,
+    sampling_is_dense_enough,
+)
+
+
+def anchor(position: float, offset: float, accepted: bool = True) -> Anchor:
+    return Anchor(
+        sample_start=position,
+        sample_end=position + 45,
+        subtitle_time=position,
+        offset=offset,
+        offset_mad=0.1,
+        matched_cues=8,
+        exact_matches=30,
+        fuzzy_matches=1,
+        query_coverage=0.7,
+        longest_exact_run=8,
+        uniqueness=2.0,
+        first_cue="1",
+        last_cue="8",
+        transcript="test",
+        accepted=accepted,
+    )
+
+
+def observed_anchor(
+    position: float, offset: float, first_cue: int, count: int = 10
+) -> Anchor:
+    result = anchor(position, offset)
+    result.first_cue = str(first_cue + 1)
+    result.last_cue = str(first_cue + count)
+    result.cue_observations = [
+        CueObservation(
+            cue_index=first_cue + index,
+            cue_number=str(first_cue + index + 1),
+            subtitle_start=position + index * 2,
+            audio_start=position + index * 2 + offset,
+            offset=offset + (0.04 if index % 2 else -0.04),
+        )
+        for index in range(count)
+    ]
+    return result
+
+
+class TokenTests(unittest.TestCase):
+    def test_normalizes_punctuation_and_accents(self):
+        self.assertEqual(
+            normalize_tokens("It’s déjà-vu, Manny!"),
+            ["it's", "deja", "vu", "manny"],
+        )
+
+
+class AlignmentTests(unittest.TestCase):
+    def test_local_alignment_finds_episode_excerpt(self):
+        reference = "before unrelated words mom i want to strangle that crazy old thing just ignore it after".split()
+        query = "noise mom i want to strangle the crazy old thing just ignore it noise".split()
+        result = local_align(query, reference)
+        matched_reference = [reference[reference_index] for _, reference_index in result.pairs]
+        self.assertGreaterEqual(result.exact_matches, 9)
+        self.assertGreaterEqual(result.longest_exact_run, 4)
+        self.assertIn("mom", matched_reference)
+        self.assertIn("ignore", matched_reference)
+
+
+class TimingModelTests(unittest.TestCase):
+    def test_constant_offsets(self):
+        model = fit_timing_model(
+            [anchor(100, -0.80), anchor(500, -0.75), anchor(900, -0.78)]
+        )
+        self.assertTrue(model.safe)
+        self.assertEqual(model.kind, "constant")
+        self.assertAlmostEqual(model.intercept, -0.78, places=2)
+
+    def test_smooth_drift(self):
+        samples = [
+            anchor(position, -1.0 + 0.001 * position)
+            for position in (100, 400, 700, 1000)
+        ]
+        model = fit_timing_model(samples)
+        self.assertTrue(model.safe)
+        self.assertEqual(model.kind, "affine")
+        self.assertAlmostEqual(model.scale, 1.001, places=6)
+
+    def test_large_but_consistent_drift(self):
+        samples = [
+            anchor(position, 30.0 + 0.03 * position)
+            for position in (100, 400, 700, 1000)
+        ]
+        model = fit_timing_model(samples)
+        self.assertTrue(model.safe)
+        self.assertEqual(model.kind, "affine")
+        self.assertAlmostEqual(model.scale, 1.03, places=6)
+
+    def test_discontinuous_offsets_are_rejected(self):
+        samples = [
+            anchor(100, -0.5),
+            anchor(400, -0.5),
+            anchor(700, 12.0),
+            anchor(1000, 12.0),
+        ]
+        model = fit_timing_model(samples)
+        self.assertFalse(model.safe)
+        self.assertEqual(model.kind, "discontinuous")
+
+    def test_nonmonotonic_matches_are_rejected(self):
+        samples = [anchor(100, -0.5), anchor(400, -0.5), anchor(700, -0.5)]
+        samples[1].subtitle_time = 50
+        model = fit_timing_model(samples)
+        self.assertFalse(model.safe)
+        self.assertEqual(model.kind, "ambiguous")
+
+    def test_discontinuities_recommend_midpoint_probes(self):
+        samples = [
+            anchor(100, 0.1),
+            anchor(400, 0.2),
+            anchor(700, -45.0),
+            anchor(1000, 26.0),
+        ]
+        transitions = find_discontinuities(samples, window=45, duration=1300)
+        self.assertEqual(len(transitions), 2)
+        self.assertAlmostEqual(transitions[0].offset_jump, -45.2)
+        self.assertAlmostEqual(transitions[0].recommended_sample_start, 550.0)
+        self.assertAlmostEqual(transitions[1].recommended_sample_start, 850.0)
+
+
+class PiecewiseModelTests(unittest.TestCase):
+    def test_simplifies_regions_when_one_affine_fit_is_accurate(self):
+        samples = [
+            observed_anchor(100, -0.1, 0),
+            observed_anchor(200, -0.1, 10),
+            observed_anchor(300, -1.0, 20),
+            observed_anchor(400, -1.0, 30),
+            observed_anchor(500, 0.6, 40),
+            observed_anchor(600, 0.6, 50),
+        ]
+        model = fit_piecewise_model(samples, cue_count=60)
+        self.assertTrue(model.safe)
+        self.assertEqual(model.kind, "piecewise")
+        self.assertEqual(len(model.segments), 2)
+        self.assertLess(model.segments[0].p90_residual, 0.4)
+        self.assertAlmostEqual(model.segments[1].offset, 0.6, delta=0.05)
+
+    def test_single_bad_timestamp_does_not_create_segment(self):
+        samples = [observed_anchor(100, 0.2, 0, 20), observed_anchor(300, 0.2, 20, 20)]
+        samples[0].cue_observations[7].offset = 7.0
+        model = fit_piecewise_model(samples, cue_count=40)
+        self.assertTrue(model.safe)
+        self.assertEqual(len(model.segments), 1)
+
+    def test_many_bad_timestamps_still_fail_residual_gate(self):
+        samples = [observed_anchor(100, 0.2, 0, 20), observed_anchor(300, 0.2, 20, 20)]
+        for sample in samples:
+            for index, observation in enumerate(sample.cue_observations):
+                if index % 2:
+                    observation.offset += 2.0
+        model = fit_piecewise_model(samples, cue_count=40)
+        self.assertFalse(model.safe)
+
+    def test_sparse_affine_evidence_still_requires_dense_sampling(self):
+        samples = [observed_anchor(100, 0.0, 0), observed_anchor(500, 2.0, 40)]
+        model = fit_piecewise_model(samples, cue_count=60)
+        self.assertTrue(model.safe)
+        self.assertFalse(sampling_is_dense_enough(samples, duration=700, max_gap=160))
+
+    def test_piecewise_model_fits_large_smooth_drift(self):
+        samples = [
+            observed_anchor(100, 0.0, 0, 15),
+            observed_anchor(300, 0.0, 15, 15),
+        ]
+        for sample in samples:
+            for observation in sample.cue_observations:
+                observation.offset = 5.0 + 0.02 * observation.subtitle_start
+        model = fit_piecewise_model(samples, cue_count=30)
+        self.assertTrue(model.safe)
+        self.assertEqual(len(model.segments), 1)
+        self.assertAlmostEqual(model.segments[0].slope, 0.02, places=4)
+
+    def test_acceptable_affine_region_is_not_oversegmented(self):
+        samples = [
+            observed_anchor(100, 0.0, 0, 15),
+            observed_anchor(300, 0.0, 15, 15),
+        ]
+        for sample in samples:
+            for observation in sample.cue_observations:
+                observation.offset = 4.0 + 0.025 * observation.subtitle_start
+                if observation.cue_index % 7 == 0:
+                    observation.offset += 0.8
+        model = fit_piecewise_model(samples, cue_count=30)
+        self.assertTrue(model.safe)
+        self.assertEqual(len(model.segments), 1)
+
+    def test_piecewise_renderer_shifts_each_region(self):
+        content = (
+            "1\n00:00:10,000 --> 00:00:11,000\nOne.\n\n"
+            "2\n00:00:20,000 --> 00:00:21,000\nTwo.\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.srt"
+            path.write_text(content, encoding="utf-8")
+            cues = parse_srt(path)
+        model = PiecewiseModel(
+            "piecewise",
+            True,
+            [
+                PiecewiseSegment(0, 0, -1.0, 10, 0.1, 0.2),
+                PiecewiseSegment(1, 1, 2.0, 10, 0.1, 0.2),
+            ],
+            0,
+            "test",
+        )
+        rendered = render_piecewise_srt(cues, model)
+        self.assertIn("00:00:09,000 --> 00:00:10,000", rendered)
+        self.assertIn("00:00:22,000 --> 00:00:23,000", rendered)
+
+
+class SamplingTests(unittest.TestCase):
+    def test_default_samples_cover_episode_edges(self):
+        starts = default_sample_starts(duration=1300, window=45, count=5)
+        self.assertEqual(starts[0], 0.0)
+        self.assertEqual(starts[-1], 1255.0)
+
+    def test_fills_required_coverage_before_refining_jump(self):
+        samples = [anchor(100, 0.0), anchor(400, 2.0), anchor(700, 2.0)]
+        probes = propose_auto_probes(samples, duration=1000, window=45, max_gap=160)
+        self.assertIn(250.0, probes)
+        self.assertIn(550.0, probes)
+
+    def test_density_includes_episode_edges(self):
+        samples = [anchor(50, 0.0), anchor(180, 0.0), anchor(310, 0.0)]
+        self.assertTrue(sampling_is_dense_enough(samples, duration=430, max_gap=160))
+        self.assertFalse(sampling_is_dense_enough(samples, duration=600, max_gap=160))
+
+    def test_rejected_middle_probe_does_not_fill_a_coverage_gap(self):
+        samples = [anchor(0, 0.0), anchor(130, 0.0, False), anchor(260, 0.0)]
+        self.assertFalse(
+            sampling_is_dense_enough(samples, duration=430, max_gap=160)
+        )
+
+    def test_semantic_edges_require_first_and_last_subtitle_cues(self):
+        samples = [
+            observed_anchor(0, 0.0, 0),
+            observed_anchor(130, 0.0, 10),
+            observed_anchor(260, 0.0, 30),
+            observed_anchor(385, 0.0, 50),
+        ]
+        self.assertTrue(
+            sampling_is_dense_enough(
+                samples, duration=430, max_gap=160, cue_count=60
+            )
+        )
+        samples[0].cue_observations = samples[0].cue_observations[6:]
+        self.assertFalse(
+            sampling_is_dense_enough(
+                samples, duration=430, max_gap=160, cue_count=60
+            )
+        )
+
+    def test_missing_opening_match_walks_forward(self):
+        samples = [
+            anchor(0, 0.0, False),
+            anchor(36, 0.0, False),
+            observed_anchor(313.75, 0.0, 20),
+            observed_anchor(627.5, 0.0, 30),
+            observed_anchor(941.25, 0.0, 40),
+            observed_anchor(1255, 0.0, 50),
+        ]
+        probes = propose_auto_probes(
+            samples,
+            duration=1300,
+            window=45,
+            max_gap=400,
+            cue_count=60,
+        )
+        self.assertEqual(probes[0], 72.0)
+
+    def test_missing_ending_match_walks_backward(self):
+        missing_ending = anchor(1255, 0.0, False)
+        samples = [
+            observed_anchor(0, 0.0, 0),
+            observed_anchor(313.75, 0.0, 10),
+            observed_anchor(627.5, 0.0, 20),
+            observed_anchor(941.25, 0.0, 30),
+            missing_ending,
+        ]
+        probes = propose_auto_probes(
+            samples,
+            duration=1300,
+            window=45,
+            max_gap=400,
+            cue_count=60,
+        )
+        self.assertEqual(probes[0], 1219.0)
+
+    def test_reuse_rejects_changed_subtitle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "episode.mkv"
+            subtitle = root / "episode.en.srt"
+            report = root / "report.json"
+            media.write_bytes(b"media")
+            subtitle.write_text("original", encoding="utf-8")
+            report.write_text(
+                json.dumps(
+                    {
+                        "media": str(media),
+                        "subtitle": str(subtitle),
+                        "subtitle_sha256": hashlib.sha256(b"original").hexdigest(),
+                        "sample_window_seconds": 45,
+                        "anchors": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subtitle.write_text("changed", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Subtitle changed"):
+                reusable_anchors(report, media, subtitle)
+
+
+class SrtTests(unittest.TestCase):
+    def test_render_preserves_text(self):
+        content = (
+            "1\n00:00:01,000 --> 00:00:02,000\n<i>Hello.</i>\n\n"
+            "2\n00:00:03,000 --> 00:00:04,000\nWorld.\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.srt"
+            path.write_text(content, encoding="utf-8")
+            cues = parse_srt(path)
+        model = fit_timing_model(
+            [anchor(100, -0.5), anchor(500, -0.5), anchor(900, -0.5)]
+        )
+        rendered = render_srt(cues, model)
+        self.assertIn("00:00:00,500 --> 00:00:01,500", rendered)
+        self.assertIn("<i>Hello.</i>", rendered)
+        self.assertIn("World.", rendered)
+
+    def test_transactional_in_place_install(self):
+        content = (
+            "1\n00:00:10,000 --> 00:00:11,000\nOne.\n\n"
+            "2\n00:00:20,000 --> 00:00:21,000\nTwo.\n"
+        )
+        shifted = (
+            "1\n00:00:09,500 --> 00:00:10,500\nOne.\n\n"
+            "2\n00:00:19,500 --> 00:00:20,500\nTwo.\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "episode.en.srt"
+            path.write_text(content, encoding="utf-8")
+            original = parse_srt(path)
+            install_in_place(path, original, shifted, media_duration=30)
+            self.assertEqual(path.read_text(encoding="utf-8"), shifted)
+            self.assertFalse(
+                path.with_name(".episode.en.srt.whisper-sync.tmp").exists()
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
