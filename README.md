@@ -249,6 +249,14 @@ only when coverage reaches the meaningful beginning and end of the subtitle,
 the fitted residuals remain within tolerance, boundaries are sufficiently
 bracketed, and the result remains monotonic and within the media duration.
 
+If a sampled section cannot be transcribed or aligned reliably (for example,
+singing with sparse dialogue), unmatched cues in that failed probe window use
+the constant offset of the nearest successfully matched dialogue cue. This
+applies to opening, middle, and ending sections. Rejected matches supply no
+timing evidence; unsampled sections do not enable this fallback. Reports and
+reviews list inherited cues and their reference cues separately from direct
+matches. Model safety, temporal coverage, and install validation still apply.
+
 If opening or ending dialogue is absent from the SRT, CueSync walks its probes
 inward until it finds the first or last available cues. The missing dialogue
 remains unsubtitled, while the available cues can still be aligned correctly.

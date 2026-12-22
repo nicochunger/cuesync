@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import bisect
+import hashlib
 import math
 import os
 import shutil
@@ -189,10 +191,19 @@ def _robust_affine_fit(
     """Theil-Sen-like robust line fit: offset = intercept + slope * time."""
     if not points:
         return 0.0, 0.0, [], math.inf
+    n = len(points)
+    if n > 64:
+        # Subsample evenly so long segments stay bounded instead of O(n^2).
+        step = max(1, n // 48)
+        sample_points = points[::step]
+        if sample_points[-1] != points[-1]:
+            sample_points = [*sample_points, points[-1]]
+    else:
+        sample_points = points
     slopes = [
         (right_offset - left_offset) / (right_time - left_time)
-        for left_index, (left_time, left_offset) in enumerate(points)
-        for right_time, right_offset in points[left_index + 1 :]
+        for left_index, (left_time, left_offset) in enumerate(sample_points)
+        for right_time, right_offset in sample_points[left_index + 1 :]
         if right_time - left_time >= 10.0
     ]
     slope = statistics.median(slopes) if slopes else 0.0
@@ -246,7 +257,11 @@ def fit_piecewise_model(
                 and _percentile(parent_residuals, 0.9) <= p90_residual_limit
             ):
                 continue
-            for split in range(start + min_observations, end - min_observations + 1):
+            split_start = start + min_observations
+            split_end = end - min_observations + 1
+            split_span = split_end - split_start
+
+            def evaluate_split(split: int) -> tuple[float, int, int] | None:
                 left_intercept, left_slope, _, left_cost = _segment_fit(
                     points[start:split]
                 )
@@ -261,10 +276,41 @@ def fit_piecewise_model(
                 region_span = points[end - 1][1] - points[start][1]
                 slope_separation = abs(right_slope - left_slope) * region_span
                 if max(boundary_jump, slope_separation) < min_offset_jump:
-                    continue
+                    return None
                 gain = parent_cost - left_cost - right_cost
-                if gain >= min_split_gain and (best is None or gain > best[0]):
-                    best = (gain, range_index, split)
+                if gain >= min_split_gain:
+                    return (gain, range_index, split)
+                return None
+
+            if split_span > 24:
+                step = 4
+                coarse_best: tuple[float, int, int] | None = None
+                for split in range(split_start, split_end, step):
+                    candidate = evaluate_split(split)
+                    if candidate is not None and (
+                        coarse_best is None or candidate[0] > coarse_best[0]
+                    ):
+                        coarse_best = candidate
+                if coarse_best is not None:
+                    center = coarse_best[2]
+                    if best is None or coarse_best[0] > best[0]:
+                        best = coarse_best
+                    for split in range(
+                        max(split_start, center - step + 1),
+                        min(split_end, center + step),
+                    ):
+                        if (split - split_start) % step == 0:
+                            continue
+                        candidate = evaluate_split(split)
+                        if candidate is not None and (
+                            best is None or candidate[0] > best[0]
+                        ):
+                            best = candidate
+            else:
+                for split in range(split_start, split_end):
+                    candidate = evaluate_split(split)
+                    if candidate is not None and (best is None or candidate[0] > best[0]):
+                        best = candidate
         if best is None:
             break
         _, range_index, split = best
@@ -414,8 +460,10 @@ def install_in_place(
             staging.write_text(candidate_text, encoding="utf-8")
             os.chmod(staging, original_mode)
             validate_candidate_text(original, staging, media_duration)
+            staged_digest = hashlib.sha256(staging.read_bytes()).digest()
             os.replace(staging, subtitle)
-            validate_candidate_text(original, subtitle, media_duration)
+            if hashlib.sha256(subtitle.read_bytes()).digest() != staged_digest:
+                raise ValueError("installed subtitle does not match validated staging file")
         except Exception:
             staging.unlink(missing_ok=True)
             shutil.copy2(backup, subtitle)
@@ -445,12 +493,17 @@ def render_srt(cues: Sequence[Cue], model: TimingModel) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
-def render_document(document: SubtitleDocument, model: TimingModel) -> str:
+def render_document(
+    document: SubtitleDocument, model: TimingModel,
+    inherited: dict[int, CueObservation] | None = None,
+) -> str:
     if not model.safe:
         raise ValueError("Cannot render an unsafe timing model")
     times = [
+        (cue.start + inherited[index].offset, cue.end + inherited[index].offset)
+        if inherited and index in inherited else
         (cue.start * model.scale + model.intercept, cue.end * model.scale + model.intercept)
-        for cue in document.cues
+        for index, cue in enumerate(document.cues)
     ]
     for cue, (start, end) in zip(document.cues, times):
         if start < 0 or end <= start:
@@ -459,7 +512,8 @@ def render_document(document: SubtitleDocument, model: TimingModel) -> str:
 
 
 def render_piecewise_document(
-    document: SubtitleDocument, model: PiecewiseModel
+    document: SubtitleDocument, model: PiecewiseModel,
+    inherited: dict[int, CueObservation] | None = None,
 ) -> str:
     if not model.safe:
         raise ValueError("Cannot render an unsafe piecewise model")
@@ -472,6 +526,9 @@ def render_piecewise_document(
         segment = model.segments[segment_index]
         start = cue.start * segment.scale + segment.offset
         end = cue.end * segment.scale + segment.offset
+        if inherited and cue_index in inherited:
+            offset = inherited[cue_index].offset
+            start, end = cue.start + offset, cue.end + offset
         if start < 0 or end <= start:
             raise ValueError(f"Invalid transformed timing for cue {cue.number}")
         if previous_end >= 0 and start < previous_end - 2.0:
@@ -490,6 +547,55 @@ def _covered_cue_indices(anchors: Sequence[Anchor]) -> list[int]:
             for observation in anchor.cue_observations
         }
     )
+
+
+def inherited_cue_corrections(
+    anchors: Sequence[Anchor], cues: Sequence[Cue],
+) -> dict[int, CueObservation]:
+    """Use nearest reliable dialogue timing inside failed transcription windows.
+
+    Rejected probes identify attempted sections, but supply no timing evidence.
+    Directly matched cues keep the fitted model. Unmatched cues inside a failed
+    window inherit a constant offset from their nearest accepted observation.
+    """
+    observations = [
+        observation for anchor in anchors
+        if anchor.accepted and anchor_text_match_is_usable(anchor)
+        for observation in anchor.cue_observations
+        if abs(observation.offset - anchor.offset) <= max(0.75, 3 * anchor.offset_mad)
+    ]
+    if not observations or not cues:
+        return {}
+    grouped: dict[int, list[CueObservation]] = {}
+    for item in observations:
+        grouped.setdefault(item.cue_index, []).append(item)
+    references = []
+    for index in sorted(grouped):
+        cue = cues[index]
+        offset = statistics.median(item.offset for item in grouped[index])
+        references.append(CueObservation(index, cue.number, cue.start, cue.start + offset, offset))
+    references.sort(key=lambda item: (item.subtitle_start, item.cue_index))
+    ref_times = [item.subtitle_start for item in references]
+    observed = set(grouped)
+    failed = [anchor for anchor in anchors if not anchor.accepted]
+    inherited = {}
+    for index, cue in enumerate(cues):
+        if index in observed:
+            continue
+        pos = bisect.bisect_left(ref_times, cue.start)
+        candidates: list[CueObservation] = []
+        if pos > 0:
+            candidates.append(references[pos - 1])
+        if pos < len(references):
+            candidates.append(references[pos])
+        nearest = min(
+            candidates,
+            key=lambda item: (abs(item.subtitle_start - cue.start), item.cue_index),
+        )
+        audio_time = cue.start + nearest.offset
+        if any(anchor.sample_start <= audio_time <= anchor.sample_end for anchor in failed):
+            inherited[index] = nearest
+    return inherited
 
 
 def edge_cues_are_covered(
@@ -617,16 +723,33 @@ def propose_auto_probes(
     centers = sorted(
         (anchor.sample_start + anchor.sample_end) / 2 for anchor in trustworthy
     )
+
+    def add_gap_probes(left: float, right: float) -> None:
+        """Bisect remaining subwindows when a gap's midpoint already failed."""
+        score = 200.0 + (right - left) / max_gap
+        midpoint = (left + right) / 2 - window / 2
+        if not any(abs(midpoint - start) < window * 0.35 for start in existing_starts):
+            candidates.append((score, midpoint))
+            return
+        tried_centers = sorted({
+            (anchor.sample_start + anchor.sample_end) / 2 for anchor in anchors
+            if left < (anchor.sample_start + anchor.sample_end) / 2 < right
+        })
+        boundaries = [left, *tried_centers, right]
+        for lower, upper in zip(boundaries, boundaries[1:]):
+            if upper - lower > window * 0.7:
+                candidates.append((score + (upper - lower) / (right - left),
+                                   (lower + upper) / 2 - window / 2))
+
     if centers:
         if centers[0] > max_gap:
-            candidates.append((200.0 + centers[0] / max_gap, max(0.0, centers[0] / 2 - window / 2)))
+            add_gap_probes(0.0, centers[0])
         for left, right in zip(centers, centers[1:]):
             gap = right - left
             if gap > max_gap:
-                candidates.append((200.0 + gap / max_gap, (left + right) / 2 - window / 2))
+                add_gap_probes(left, right)
         if duration - centers[-1] > max_gap:
-            start = (centers[-1] + duration) / 2 - window / 2
-            candidates.append((200.0 + (duration - centers[-1]) / max_gap, start))
+            add_gap_probes(centers[-1], duration)
 
     # If coverage is already dense but the model remains unresolved, keep
     # bisecting the most different neighboring anchors.
@@ -656,4 +779,3 @@ def propose_auto_probes(
             continue
         selected.append(start)
     return selected
-

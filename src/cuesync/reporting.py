@@ -53,6 +53,7 @@ def report_payload(
     eligible_cue_indices: Sequence[int],
     exclusion_counts: dict[str, int],
     vad_summary: dict[str, object],
+    inherited: dict[int, CueObservation] | None = None,
 ) -> dict:
     discontinuities = find_discontinuities(
         anchors, window, duration, discontinuity_threshold
@@ -79,6 +80,10 @@ def report_payload(
         "timing_model": asdict(timing_model),
         "piecewise_model": asdict(piecewise_model),
         "sampling_dense_enough": sampling_dense,
+        "inherited_cue_corrections": [
+            {"cue_index": index, "source_cue": reference.cue_number, "offset": reference.offset}
+            for index, reference in sorted((inherited or {}).items())
+        ],
         "dialogue_filter": {
             "total_cues": cue_count,
             "alignment_eligible_cues": len(eligible_cue_indices),
@@ -109,6 +114,14 @@ def render_review_html(payload: dict, candidate_kind: str | None) -> str:
     dialogue_filter = payload.get("dialogue_filter", {})
     voice_activity = payload.get("voice_activity", {})
     status = "Accepted" if candidate_kind else "Rejected"
+    inherited = payload.get("inherited_cue_corrections", [])
+    inherited_note = (
+        f"<h2>Inherited timing</h2><p>{len(inherited)} unmatched cues in failed probe "
+        "windows inherit their nearest reliable dialogue offset.</p><ul>"
+        + "".join(f"<li>Cue {item['cue_index'] + 1}: {item['offset']:+.3f}s "
+                  f"from cue {escaped(item['source_cue'])}</li>" for item in inherited)
+        + "</ul>" if inherited else ""
+    )
     stream = payload["audio_stream"]
     stream_label = (
         f"audio stream {stream['ordinal']} (index {stream['index']}, "
@@ -150,6 +163,7 @@ th{{background:#f6f8fa}} td:last-child{{max-width:36rem;white-space:pre-wrap}} c
 <h2>Confidence</h2>
 <ul><li>{accepted}/{len(anchors)} probes accepted</li><li>Dialogue cues used for alignment: {dialogue_filter.get('alignment_eligible_cues', 'unknown')}; excluded: {dialogue_filter.get('excluded_cues', 'unknown')}</li><li>Voice activity: {escaped(voice_activity.get('status', 'not recorded'))}; {voice_activity.get('interval_count', 0)} speech interval(s)</li><li>Temporal coverage: {'yes' if payload['sampling_dense_enough'] else 'no'}</li><li>First dialogue cues: {'yes' if coverage['start'] else 'no'}; last dialogue cues: {'yes' if coverage['end'] else 'no'}</li><li>Global model: {escaped(timing['kind'])}, safe={timing['safe']}, max residual {timing['max_residual']:.3f}s</li><li>Piecewise model: safe={piecewise['safe']}, {len(piecewise['segments'])} segment(s), boundary gap {piecewise['max_boundary_gap_cues']} cue(s)</li></ul>
 <h2>Piecewise corrections</h2><table><thead><tr><th>Cues</th><th>Offset</th><th>Scale</th><th>Observations</th><th>P90 residual</th></tr></thead><tbody>{segment_rows}</tbody></table>
+{inherited_note}
 <h2>Probes</h2><table><thead><tr><th>Audio window</th><th>Matched cues</th><th>Offset</th><th>Exact words</th><th>Coverage</th><th>Status</th><th>Transcript</th></tr></thead><tbody>{anchor_rows}</tbody></table>
 </body></html>"""
 

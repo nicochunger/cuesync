@@ -50,6 +50,8 @@ from cuesync.engine import (
 from cuesync.subtitles import parse_subtitle, render_subtitle
 from cuesync.transcription import FasterWhisperTranscriber, canonicalize_faster_segments
 from cuesync.cli import main
+from cuesync.timing import inherited_cue_corrections, render_piecewise_document
+from cuesync.models import Cue
 from cuesync.errors import DependencyError
 
 
@@ -90,6 +92,69 @@ def observed_anchor(
         for index in range(count)
     ]
     return result
+
+
+class InheritedTimingTests(unittest.TestCase):
+    def setUp(self):
+        self.cues = [Cue(str(index + 1), index * 2 + 1, index * 2 + 2,
+                         "", [f"Dialogue {index}"]) for index in range(20)]
+        self.good = observed_anchor(1, 0.5, 0)
+        self.bad = anchor(20, 3.0, False)
+        self.bad.matched_cues = 2
+
+    def test_sparse_tail_inherits_last_accepted_cue_not_rejected_offset(self):
+        inherited = inherited_cue_corrections([self.good, self.bad], self.cues)
+        self.assertEqual(inherited[19].cue_index, 9)
+        self.assertAlmostEqual(inherited[19].offset, 0.54)
+        self.assertNotIn(9, inherited)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.srt"
+            candidate = Path(directory) / "candidate.srt"
+            source.write_text(render_srt(self.cues, fit_timing_model([
+                anchor(0, 0), anchor(100, 0), anchor(200, 0)
+            ])), encoding="utf-8")
+            document = parse_subtitle(source)
+            model = PiecewiseModel("piecewise", True, [
+                PiecewiseSegment(0, 19, 0.5, 10, 0, 0, 0.001, 1.001)
+            ], 0, "test")
+            candidate.write_text(render_piecewise_document(document, model, inherited), encoding="utf-8")
+            validate_candidate_text(document, candidate, 60)
+            corrected = parse_subtitle(candidate).cues
+            self.assertAlmostEqual(corrected[-1].start - self.cues[-1].start, 0.54)
+            self.assertEqual([c.lines for c in corrected], [c.lines for c in self.cues])
+
+    def test_unsampled_cues_do_not_inherit(self):
+        self.assertEqual(inherited_cue_corrections([self.good], self.cues), {})
+        self.bad.sample_start = 100
+        self.bad.sample_end = 145
+        self.assertEqual(inherited_cue_corrections([self.good, self.bad], self.cues), {})
+
+    def test_low_coverage_singing_probe_can_inherit(self):
+        self.bad.matched_cues = 8
+        self.bad.query_coverage = 0.14
+        self.assertIn(19, inherited_cue_corrections([self.good, self.bad], self.cues))
+
+    def test_middle_gap_uses_nearest_reference_on_each_side(self):
+        later = observed_anchor(31, 1.5, 15, 5)
+        inherited = inherited_cue_corrections([self.good, self.bad, later], self.cues)
+        self.assertEqual(inherited[10].cue_index, 9)
+        self.assertEqual(inherited[14].cue_index, 15)
+        self.assertAlmostEqual(inherited[14].offset, 1.46)
+
+    def test_opening_gap_can_inherit(self):
+        self.good = observed_anchor(21, 0.5, 10)
+        self.bad.sample_start = 0
+        self.assertEqual(inherited_cue_corrections([self.good, self.bad], self.cues)[0].cue_index, 10)
+
+    def test_no_trustworthy_dialogue_cannot_inherit(self):
+        self.good.accepted = False
+        self.assertEqual(inherited_cue_corrections([self.good, self.bad], self.cues), {})
+
+    def test_outlier_in_accepted_probe_is_not_an_inheritance_reference(self):
+        self.good.cue_observations[-1].offset = -4.3
+        inherited = inherited_cue_corrections([self.good, self.bad], self.cues)
+        self.assertEqual(inherited[19].cue_index, 8)
+        self.assertAlmostEqual(inherited[19].offset, 0.46)
 
 
 class TokenTests(unittest.TestCase):
@@ -511,6 +576,13 @@ class SamplingTests(unittest.TestCase):
         self.assertFalse(
             sampling_is_dense_enough(samples, duration=430, max_gap=160)
         )
+
+    def test_failed_gap_midpoint_automatically_probes_both_sides(self):
+        samples = [anchor(0, 0.0), anchor(130, 0.0, False), anchor(260, 0.0)]
+        probes = propose_auto_probes(samples, duration=305, window=45, max_gap=160)
+        self.assertIn(65.0, probes)
+        self.assertIn(195.0, probes)
+        self.assertNotIn(130.0, probes)
 
     def test_semantic_edges_require_first_and_last_subtitle_cues(self):
         samples = [

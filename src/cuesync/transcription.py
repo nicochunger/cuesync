@@ -11,7 +11,7 @@ from .errors import DependencyError, ModelError
 class Transcriber(Protocol):
     compute_type: str
 
-    def transcribe(self, audio: Path) -> dict: ...
+    def transcribe(self, audio: Path | object, *, beam_size: int | None = None) -> dict: ...
 
 
 def canonicalize_faster_segments(segments: Iterable[object]) -> dict:
@@ -53,6 +53,7 @@ class FasterWhisperTranscriber:
         compute_type: str,
         device: str,
         language: str | None,
+        beam_size: int = 1,
     ) -> None:
         try:
             from faster_whisper import WhisperModel
@@ -63,6 +64,7 @@ class FasterWhisperTranscriber:
 
         self.compute_type = compute_type
         self.language = language
+        self.beam_size = beam_size
         model_options = {
             "device": device,
             "compute_type": compute_type,
@@ -78,15 +80,16 @@ class FasterWhisperTranscriber:
                 f"could not load speech model {model_name!r}: {error}"
             ) from error
 
-    def transcribe(self, audio: Path) -> dict:
+    def transcribe(self, audio: Path | object, *, beam_size: int | None = None) -> dict:
         try:
+            source = str(audio) if isinstance(audio, Path) else audio
             segments, _ = self.model.transcribe(
-                str(audio),
+                source,
                 language=self.language,
                 task="transcribe",
                 word_timestamps=True,
                 temperature=0,
-                beam_size=5,
+                beam_size=self.beam_size if beam_size is None else beam_size,
                 condition_on_previous_text=False,
                 vad_filter=False,
             )
@@ -102,7 +105,8 @@ def load_transcriber(
     compute_type: str,
     device: str = "cpu",
     language: str | None = "en",
+    beam_size: int = 1,
 ) -> Transcriber:
     return FasterWhisperTranscriber(
-        model_name, model_dir, threads, compute_type, device, language
+        model_name, model_dir, threads, compute_type, device, language, beam_size
     )

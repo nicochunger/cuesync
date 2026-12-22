@@ -128,27 +128,30 @@ def subtitle_word_stream(cues: Sequence[Cue]) -> list[SubtitleWord]:
 def edit_distance_at_most_one(left: str, right: str) -> bool:
     if left == right:
         return True
-    if min(len(left), len(right)) < 5 or abs(len(left) - len(right)) > 1:
+    len_left = len(left)
+    len_right = len(right)
+    if (len_left if len_left < len_right else len_right) < 5 or abs(len_left - len_right) > 1:
         return False
     if left[0] != right[0]:
         return False
-    previous = list(range(len(right) + 1))
-    for i, char_left in enumerate(left, 1):
-        current = [i]
-        row_min = i
-        for j, char_right in enumerate(right, 1):
-            current.append(
-                min(
-                    previous[j] + 1,
-                    current[j - 1] + 1,
-                    previous[j - 1] + (char_left != char_right),
-                )
-            )
-            row_min = min(row_min, current[-1])
-        if row_min > 1:
+    i = j = 1
+    edits = 0
+    while i < len_left and j < len_right:
+        if left[i] == right[j]:
+            i += 1
+            j += 1
+            continue
+        if edits:
             return False
-        previous = current
-    return previous[-1] <= 1
+        edits = 1
+        if len_left > len_right:
+            i += 1
+        elif len_right > len_left:
+            j += 1
+        else:
+            i += 1
+            j += 1
+    return edits + (len_left - i) + (len_right - j) <= 1
 
 
 def token_score(query: str, reference: str) -> float:
@@ -157,6 +160,64 @@ def token_score(query: str, reference: str) -> float:
     if edit_distance_at_most_one(query, reference):
         return 1.25
     return -2.5
+
+
+def build_trigram_index(reference: Sequence[str]) -> dict[tuple[str, str, str], list[int]]:
+    """Build an inverted index mapping each 3-token sequence to reference positions."""
+    index: dict[tuple[str, str, str], list[int]] = {}
+    limit = len(reference) - 2
+    if limit <= 0:
+        return index
+    for position in range(limit):
+        key = (reference[position], reference[position + 1], reference[position + 2])
+        bucket = index.get(key)
+        if bucket is None:
+            index[key] = [position]
+        else:
+            bucket.append(position)
+    return index
+
+
+def _candidate_windows(
+    query: Sequence[str],
+    reference_len: int,
+    index: dict[tuple[str, str, str], list[int]],
+    min_start: int = 0,
+    max_end: int | None = None,
+) -> list[tuple[int, int]]:
+    """Find merged reference slices containing trigram hits with the query."""
+    if max_end is None:
+        max_end = reference_len
+    if max_end <= min_start or len(query) < 3:
+        return []
+    pad = len(query) + 16
+    raw_ranges: list[tuple[int, int]] = []
+    seen_diagonals: set[int] = set()
+    for query_pos in range(len(query) - 2):
+        hits = index.get((query[query_pos], query[query_pos + 1], query[query_pos + 2]))
+        if not hits:
+            continue
+        for ref_pos in hits:
+            diagonal = ref_pos - query_pos
+            if diagonal in seen_diagonals:
+                continue
+            seen_diagonals.add(diagonal)
+            start = max(min_start, ref_pos - pad)
+            end = min(max_end, ref_pos + 3 + pad)
+            if end > start:
+                raw_ranges.append((start, end))
+    if not raw_ranges:
+        return []
+    raw_ranges.sort()
+    merged: list[tuple[int, int]] = [raw_ranges[0]]
+    for start, end in raw_ranges[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _local_align_once(
@@ -172,24 +233,40 @@ def _local_align_once(
     best_score = 0.0
     best_i = best_j = 0
     gap_penalty = 1.5
+    edit_check = edit_distance_at_most_one
 
     for i, query_word in enumerate(query, 1):
         current = [0.0] * (columns + 1)
         direction_row = directions[i]
+        row_best_left = 0.0
         for j, reference_word in enumerate(reference, 1):
-            diagonal = previous[j - 1] + token_score(query_word, reference_word)
-            up = previous[j] - gap_penalty
-            left = current[j - 1] - gap_penalty
-            score = max(0.0, diagonal, up, left)
-            current[j] = score
-            if score == 0.0:
-                direction_row[j] = 0
-            elif score == diagonal:
-                direction_row[j] = 1
-            elif score == up:
-                direction_row[j] = 2
+            if query_word == reference_word:
+                diagonal = previous[j - 1] + 3.0
+            elif edit_check(query_word, reference_word):
+                diagonal = previous[j - 1] + 1.25
             else:
-                direction_row[j] = 3
+                diagonal = previous[j - 1] - 2.5
+            up = previous[j] - gap_penalty
+            left = row_best_left - gap_penalty
+            if diagonal >= up:
+                if diagonal >= left:
+                    score = diagonal
+                    direction = 1
+                else:
+                    score = left
+                    direction = 3
+            elif up >= left:
+                score = up
+                direction = 2
+            else:
+                score = left
+                direction = 3
+            if score <= 0.0:
+                score = 0.0
+                direction = 0
+            current[j] = score
+            direction_row[j] = direction
+            row_best_left = score
             if score > best_score:
                 best_score = score
                 best_i, best_j = i, j
@@ -203,13 +280,14 @@ def _local_align_once(
         if direction == 0:
             break
         if direction == 1:
-            score = token_score(query[i - 1], reference[j - 1])
-            if score > 0:
+            q_word = query[i - 1]
+            r_word = reference[j - 1]
+            if q_word == r_word:
                 pairs.append((i - 1, reference_offset + j - 1))
-                if query[i - 1] == reference[j - 1]:
-                    exact += 1
-                else:
-                    fuzzy += 1
+                exact += 1
+            elif edit_check(q_word, r_word):
+                pairs.append((i - 1, reference_offset + j - 1))
+                fuzzy += 1
             i -= 1
             j -= 1
         elif direction == 2:
@@ -244,20 +322,61 @@ def _local_align_once(
     )
 
 
-def local_align(query: Sequence[str], reference: Sequence[str]) -> LocalMatch:
-    best = _local_align_once(query, reference)
+def local_align(
+    query: Sequence[str],
+    reference: Sequence[str],
+    *,
+    reference_index: dict[tuple[str, str, str], list[int]] | None = None,
+    min_exact_matches: int = 10,
+    min_exact_run: int = 3,
+) -> LocalMatch:
+    if not query or not reference:
+        return LocalMatch(0, 0, [], 0, 0, 0, 0, 0, 0)
+
+    use_index = len(query) >= 3 and (reference_index is not None or len(reference) >= 200)
+    if use_index:
+        index = reference_index if reference_index is not None else build_trigram_index(reference)
+        windows = _candidate_windows(query, len(reference), index)
+        if not windows:
+            return LocalMatch(0, 0, [], 0, 0, 0, 0, 0, 0)
+        best = _local_align_once(query, reference[windows[0][0]:windows[0][1]], windows[0][0])
+        for start, end in windows[1:]:
+            candidate = _local_align_once(query, reference[start:end], start)
+            if candidate.score > best.score:
+                best = candidate
+    else:
+        index = None
+        best = _local_align_once(query, reference)
+
     if not best.pairs:
         return best
+    if best.exact_matches < min_exact_matches or best.longest_exact_run < min_exact_run:
+        return best
+
     exclusion = max(30, len(query))
     left_end = max(0, best.reference_start - exclusion)
     right_start = min(len(reference), best.reference_end + exclusion + 1)
     alternative_scores = [0.0]
-    if left_end:
-        alternative_scores.append(_local_align_once(query, reference[:left_end]).score)
-    if right_start < len(reference):
-        alternative_scores.append(
-            _local_align_once(query, reference[right_start:], right_start).score
-        )
+    if use_index and index is not None:
+        if left_end:
+            for start, end in _candidate_windows(query, len(reference), index, 0, left_end):
+                alternative_scores.append(
+                    _local_align_once(query, reference[start:end], start).score
+                )
+        if right_start < len(reference):
+            for start, end in _candidate_windows(
+                query, len(reference), index, right_start, len(reference)
+            ):
+                alternative_scores.append(
+                    _local_align_once(query, reference[start:end], start).score
+                )
+    else:
+        if left_end:
+            alternative_scores.append(_local_align_once(query, reference[:left_end]).score)
+        if right_start < len(reference):
+            alternative_scores.append(
+                _local_align_once(query, reference[right_start:], right_start).score
+            )
     best.second_score = max(alternative_scores)
     return best
 

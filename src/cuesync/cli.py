@@ -8,22 +8,23 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Sequence
 
 from .errors import CueSyncError
 from .alignment import (
-    cue_alignment_exclusion_reason, dialogue_cue_indices, local_align,
-    make_anchor, subtitle_word_stream, whisper_words,
+    build_trigram_index, clean_caption_text, cue_alignment_exclusion_reason,
+    dialogue_cue_indices, local_align, make_anchor, normalize_tokens,
+    subtitle_word_stream, whisper_words,
 )
 from .media import (
     adjust_probes_to_speech, audio_streams, choose_audio_stream,
-    default_sample_starts, detect_speech_intervals, extract_audio_window,
-    probe_media,
+    default_sample_starts, detect_speech_intervals_in_ranges,
+    extract_audio_pcm, probe_media, slice_cached_audio,
 )
-from .models import Anchor, SpeechInterval
+from .models import Anchor, CueObservation, SpeechInterval, SubtitleWord
 from .reporting import (
     parse_sample_starts, print_anchor, report_payload, render_review_html,
     reusable_anchors,
@@ -32,9 +33,9 @@ from .subtitles import parse_subtitle
 from .timing import (
     edge_cues_are_covered, find_discontinuities, fit_piecewise_model,
     fit_timing_model, install_in_place, propose_auto_probes, render_document,
-    render_piecewise_document, sampling_is_dense_enough,
+    render_piecewise_document, sampling_is_dense_enough, inherited_cue_corrections,
 )
-from .transcription import load_transcriber
+from .transcription import Transcriber, load_transcriber
 
 
 MEDIA_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".mpg", ".mpeg"}
@@ -43,7 +44,11 @@ SUBTITLE_TAGS = {"default", "forced", "sdh", "cc", "hi"}
 LANGUAGE_TAG_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z]{2})?$", re.IGNORECASE)
 
 
-def sync_main(argv: Sequence[str] | None = None) -> int:
+def sync_main(
+    argv: Sequence[str] | None = None,
+    *,
+    transcriber: Transcriber | None = None,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("media", type=Path)
     parser.add_argument("subtitle", type=Path)
@@ -117,6 +122,12 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--lead-ms", type=float, default=100.0)
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument(
+        "--beam-size",
+        type=int,
+        default=1,
+        help="faster-whisper beam size for initial probe pass (default: 1, retries rejected probes with 5)",
+    )
     parser.add_argument("--min-exact-matches", type=int, default=10)
     parser.add_argument("--min-coverage", type=float, default=0.30)
     parser.add_argument("--max-offset-mad", type=float, default=0.75)
@@ -176,19 +187,37 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
 
     document = parse_subtitle(args.subtitle)
     cues = document.cues
-    eligible_cues = dialogue_cue_indices(cues)
+    eligible_cues: list[int] = []
     exclusion_counts: dict[str, int] = {}
-    for cue in cues:
+    subtitle_words: list[SubtitleWord] = []
+    for cue_index, cue in enumerate(cues):
         reason = cue_alignment_exclusion_reason(cue)
-        if reason:
+        if reason is not None:
             exclusion_counts[reason] = exclusion_counts.get(reason, 0) + 1
+            continue
+        eligible_cues.append(cue_index)
+        tokens = normalize_tokens(clean_caption_text(cue.lines))
+        count = len(tokens)
+        for position, token in enumerate(tokens):
+            fraction = position / max(1, count)
+            subtitle_words.append(
+                SubtitleWord(
+                    token=token,
+                    cue_index=cue_index,
+                    position=position,
+                    cue_word_count=count,
+                    nominal_time=cue.start + fraction * (cue.end - cue.start),
+                )
+            )
+    if not subtitle_words:
+        raise ValueError("Subtitle contains no alignable words")
     print(
         f"Dialogue filter: {len(eligible_cues)}/{len(cues)} cues eligible for alignment; "
         f"{len(cues) - len(eligible_cues)} excluded.",
         flush=True,
     )
-    subtitle_words = subtitle_word_stream(cues)
     subtitle_tokens = [word.token for word in subtitle_words]
+    reference_index = build_trigram_index(subtitle_tokens)
     duration, selected_audio = probe_media(
         args.media, args.audio_stream, args.audio_language
     )
@@ -205,19 +234,23 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
             args.reuse_report, args.media, args.subtitle
         )
 
+    def coverage_with_inheritance() -> tuple[bool, dict[int, CueObservation]]:
+        start, end = edge_cues_are_covered(
+            anchors, len(cues), eligible_cue_indices=eligible_cues
+        )
+        inherited = inherited_cue_corrections(anchors, cues)
+        start = start or bool(eligible_cues) and all(index in inherited for index in eligible_cues[:6])
+        end = end or bool(eligible_cues) and all(index in inherited for index in eligible_cues[-6:])
+        temporal = sampling_is_dense_enough(anchors, duration, args.max_sample_gap)
+        return temporal and start and end, inherited
+
     starts = parse_sample_starts(args.sample_at)
     if not starts and anchors:
         cached_timing_model = fit_timing_model(
             anchors, residual_limit=args.residual_limit
         )
         cached_piecewise_model = fit_piecewise_model(anchors, len(cues))
-        cached_dense = sampling_is_dense_enough(
-            anchors,
-            duration,
-            args.max_sample_gap,
-            len(cues),
-            eligible_cue_indices=eligible_cues,
-        )
+        cached_dense, _ = coverage_with_inheritance()
         if not cached_dense or not (
             cached_timing_model.safe or cached_piecewise_model.safe
         ):
@@ -233,6 +266,7 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
         starts = default_sample_starts(duration, args.window, args.samples)
     starts = sorted(set(round(max(0.0, min(start, duration - args.window)), 3) for start in starts))
     speech_intervals: list[SpeechInterval] = []
+    cached_vad_audio: list[tuple[float, float, object]] = []
     vad_summary: dict[str, object] = {
         "enabled": not args.no_vad,
         "status": "disabled" if args.no_vad else "not needed",
@@ -243,12 +277,22 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
     if starts and not args.no_vad:
         vad_started = time.monotonic()
         try:
-            speech_intervals = detect_speech_intervals(
-                args.media,
-                selected_audio,
-                args.vad_threshold,
-                duration=duration,
-            )
+            limit = max(0.0, duration - args.window)
+            vad_ranges = [
+                (start - args.window, start + 2 * args.window)
+                for start in starts
+                if not (abs(start) < 0.001 or abs(start - limit) < 0.001)
+            ]
+            if vad_ranges:
+                speech_intervals, cached_vad_audio = detect_speech_intervals_in_ranges(
+                    args.media,
+                    selected_audio,
+                    vad_ranges,
+                    args.vad_threshold,
+                    duration=duration,
+                )
+            else:
+                speech_intervals = []
             vad_elapsed = time.monotonic() - vad_started
             speech_seconds = sum(
                 interval.end - interval.start for interval in speech_intervals
@@ -294,8 +338,7 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
     existing_starts = {round(anchor.sample_start, 3) for anchor in anchors}
     starts = [start for start in starts if start not in existing_starts]
 
-    transcriber = None
-    if starts:
+    if starts and transcriber is None:
         print(
             f"Loading {args.model} via faster-whisper on {args.device} "
             f"({args.compute_type})...",
@@ -308,35 +351,50 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
             args.compute_type,
             args.device,
             language,
+            beam_size=args.beam_size,
         )
-    elif anchors:
+    elif not starts and anchors:
         print("No new probes needed; using all reusable anchors.", flush=True)
 
     initial_new_samples = len(starts)
     automatic_probes = 0
     pending_starts = starts
-    with tempfile.TemporaryDirectory(prefix="cuesync-") as temp_dir:
-        temp_path = Path(temp_dir)
+    def load_probe_audio(start: float, end: float):
+        cached = slice_cached_audio(cached_vad_audio, start, end)
+        if cached is not None:
+            return cached
+        return extract_audio_pcm(args.media, start, end - start, selected_audio)
+
+    with ThreadPoolExecutor(max_workers=1) as extractor:
         processed_new = 0
         while pending_starts:
             round_starts = pending_starts
             pending_starts = []
-            for start in round_starts:
+            round_futures = [
+                (
+                    start,
+                    min(duration, start + args.window),
+                    extractor.submit(
+                        load_probe_audio, start, min(duration, start + args.window)
+                    ),
+                )
+                for start in round_starts
+            ]
+            for start, end, audio_future in round_futures:
                 processed_new += 1
-                end = min(duration, start + args.window)
-                audio_path = temp_path / f"sample-{processed_new:02d}.wav"
                 print(
                     f"[probe {processed_new}] extracting and transcribing "
                     f"{start:.2f}-{end:.2f}s...",
                     flush=True,
                 )
-                extract_audio_window(
-                    args.media, audio_path, start, end - start, selected_audio
-                )
-                result = transcriber.transcribe(audio_path)
+                audio = audio_future.result()
+                result = transcriber.transcribe(audio)
                 transcribed_words = whisper_words(result, start)
                 match = local_align(
-                    [word.token for word in transcribed_words], subtitle_tokens
+                    [word.token for word in transcribed_words],
+                    subtitle_tokens,
+                    reference_index=reference_index,
+                    min_exact_matches=args.min_exact_matches,
                 )
                 anchor = make_anchor(
                     start,
@@ -351,6 +409,30 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
                     args.min_coverage,
                     args.max_offset_mad,
                 )
+                if not anchor.accepted and args.beam_size < 5:
+                    retry_result = transcriber.transcribe(audio, beam_size=5)
+                    retry_words = whisper_words(retry_result, start)
+                    retry_match = local_align(
+                        [word.token for word in retry_words],
+                        subtitle_tokens,
+                        reference_index=reference_index,
+                        min_exact_matches=args.min_exact_matches,
+                    )
+                    retry_anchor = make_anchor(
+                        start,
+                        end,
+                        retry_words,
+                        subtitle_words,
+                        cues,
+                        retry_match,
+                        retry_result.get("text", ""),
+                        args.lead_ms / 1000,
+                        args.min_exact_matches,
+                        args.min_coverage,
+                        args.max_offset_mad,
+                    )
+                    if retry_anchor.accepted or retry_anchor.exact_matches > anchor.exact_matches:
+                        anchor = retry_anchor
                 anchors.append(anchor)
                 print_anchor(anchor)
 
@@ -359,13 +441,7 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
                 anchors, residual_limit=args.residual_limit
             )
             piecewise_model = fit_piecewise_model(anchors, len(cues))
-            dense = sampling_is_dense_enough(
-                anchors,
-                duration,
-                args.max_sample_gap,
-                len(cues),
-                eligible_cue_indices=eligible_cues,
-            )
+            dense, inherited = coverage_with_inheritance()
             if dense and (timing_model.safe or piecewise_model.safe):
                 break
             remaining = args.max_auto_probes - automatic_probes
@@ -412,57 +488,53 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
 
     timing_model = fit_timing_model(anchors, residual_limit=args.residual_limit)
     piecewise_model = fit_piecewise_model(anchors, len(cues))
-    dense = sampling_is_dense_enough(
-        anchors,
-        duration,
-        args.max_sample_gap,
-        len(cues),
-        eligible_cue_indices=eligible_cues,
-    )
+    dense, inherited = coverage_with_inheritance()
 
     candidate_text: str | None = None
     candidate_kind: str | None = None
     if dense:
         try:
             if piecewise_model.safe and len(piecewise_model.segments) > 1:
-                candidate_text = render_piecewise_document(document, piecewise_model)
+                candidate_text = render_piecewise_document(document, piecewise_model, inherited)
                 candidate_kind = "piecewise"
             elif timing_model.safe:
-                candidate_text = render_document(document, timing_model)
+                candidate_text = render_document(document, timing_model, inherited)
                 candidate_kind = timing_model.kind
             elif piecewise_model.safe:
-                candidate_text = render_piecewise_document(document, piecewise_model)
+                candidate_text = render_piecewise_document(document, piecewise_model, inherited)
                 candidate_kind = piecewise_model.kind
         except ValueError as error:
             piecewise_model.safe = False
             piecewise_model.reason = f"render validation failed: {error}"
-    payload = report_payload(
-        args.media,
-        args.subtitle,
-        duration,
-        selected_audio,
-        args.model,
-        args.device,
-        language,
-        args.compute_type,
-        args.window,
-        args.lead_ms / 1000,
-        anchors,
-        timing_model,
-        piecewise_model,
-        args.discontinuity_threshold,
-        dense,
-        len(cues),
-        eligible_cues,
-        exclusion_counts,
-        vad_summary,
-    )
-    if args.report:
-        args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    if args.review:
-        args.review.write_text(
-            render_review_html(payload, candidate_kind), encoding="utf-8"
+    if args.report or args.review:
+        payload = report_payload(
+            args.media,
+            args.subtitle,
+            duration,
+            selected_audio,
+            args.model,
+            args.device,
+            language,
+            args.compute_type,
+            args.window,
+            args.lead_ms / 1000,
+            anchors,
+            timing_model,
+            piecewise_model,
+            args.discontinuity_threshold,
+            dense,
+            len(cues),
+            eligible_cues,
+            exclusion_counts,
+            vad_summary,
+            inherited,
         )
+        if args.report:
+            args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        if args.review:
+            args.review.write_text(
+                render_review_html(payload, candidate_kind), encoding="utf-8"
+            )
     print(
         f"Timing model: {timing_model.kind}; safe={timing_model.safe}; "
         f"scale={timing_model.scale:.9f}; intercept={timing_model.intercept:+.3f}s; "
@@ -486,6 +558,12 @@ def sync_main(argv: Sequence[str] | None = None) -> int:
         f"last cues={'yes' if end_edge_covered else 'no'}.",
         flush=True,
     )
+    if inherited:
+        print(
+            f"Transcription fallback: {len(inherited)} unmatched cues inherit "
+            "offsets from their nearest reliable dialogue cues.",
+            flush=True,
+        )
     print(
         f"Piecewise model: {piecewise_model.kind}; safe={piecewise_model.safe}; "
         f"segments={len(piecewise_model.segments)}; "
@@ -599,6 +677,12 @@ def batch_main(argv: Sequence[str]) -> int:
     parser.add_argument("--compute-type", default="int8")
     parser.add_argument("--model-dir", type=Path)
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument(
+        "--beam-size",
+        type=int,
+        default=1,
+        help="faster-whisper beam size for initial probe pass (default: 1, retries rejected probes with 5)",
+    )
     parser.add_argument("--no-vad", action="store_true")
     parser.add_argument("--vad-threshold", type=float, default=0.5)
     parser.add_argument("--report-dir", type=Path)
@@ -623,6 +707,23 @@ def batch_main(argv: Sequence[str]) -> int:
         args.review_dir.mkdir(parents=True, exist_ok=True)
 
     failures = 0
+    shared_transcriber = None
+    if pairs:
+        batch_language = None if args.language.lower() == "auto" else args.language
+        print(
+            f"Loading {args.model} via faster-whisper on {args.device} "
+            f"({args.compute_type})...",
+            flush=True,
+        )
+        shared_transcriber = load_transcriber(
+            args.model,
+            args.model_dir,
+            args.threads,
+            args.compute_type,
+            args.device,
+            batch_language,
+            beam_size=args.beam_size,
+        )
     for index, (media, subtitle) in enumerate(pairs, 1):
         print(f"\n[{index}/{len(pairs)}] {subtitle.name}", flush=True)
         forwarded = [
@@ -632,6 +733,7 @@ def batch_main(argv: Sequence[str]) -> int:
             "--language", args.language,
             "--compute-type", args.compute_type,
             "--threads", str(args.threads),
+            "--beam-size", str(args.beam_size),
         ]
         if args.audio_stream is not None:
             forwarded.extend(["--audio-stream", str(args.audio_stream)])
@@ -647,7 +749,7 @@ def batch_main(argv: Sequence[str]) -> int:
         if args.review_dir:
             forwarded.extend(["--review", str(args.review_dir / f"{subtitle.name}.cuesync.html")])
         try:
-            if sync_main(forwarded) != 0:
+            if sync_main(forwarded, transcriber=shared_transcriber) != 0:
                 failures += 1
         except Exception as error:
             failures += 1

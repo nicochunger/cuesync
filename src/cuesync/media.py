@@ -142,11 +142,12 @@ def default_sample_starts(duration: float, window: float, count: int) -> list[fl
     return [first_start + index * step for index in range(count)]
 
 
-def extract_audio_window(
-    media: Path, output: Path, start: float, window: float, stream: AudioStream
-) -> None:
+def _audio_extract_command(
+    media: Path, start: float, window: float, stream: AudioStream
+) -> list[str]:
     command = [
         "ffmpeg",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -156,6 +157,9 @@ def extract_audio_window(
         str(media),
         "-t",
         f"{window:.3f}",
+        "-vn",
+        "-sn",
+        "-dn",
         "-map",
         f"0:a:{stream.ordinal}",
     ]
@@ -167,19 +171,72 @@ def extract_audio_window(
         command.extend(["-af", "pan=mono|c0=FC"])
     else:
         command.extend(["-ac", "1"])
+    return command
+
+
+def extract_audio_window(
+    media: Path, output: Path, start: float, window: float, stream: AudioStream
+) -> None:
+    command = _audio_extract_command(media, start, window, stream)
     command.extend(["-ar", "16000", "-c:a", "pcm_s16le", "-y", str(output)])
     _run_media_command(command)
 
 
-def detect_speech_intervals(
+def extract_audio_pcm(
+    media: Path,
+    start: float,
+    window: float,
+    stream: AudioStream,
+    sample_rate: int = 16000,
+):
+    """Decode an audio window directly to a mono float32 NumPy array."""
+    try:
+        import numpy as np
+    except ImportError as error:
+        raise DependencyError(
+            "numpy is unavailable; reinstall CueSync dependencies"
+        ) from error
+    command = _audio_extract_command(media, start, window, stream)
+    command.extend(
+        ["-ar", str(sample_rate), "-c:a", "pcm_f32le", "-f", "f32le", "-"]
+    )
+    result = _run_media_command(command)
+    audio = np.frombuffer(result.stdout, dtype=np.float32)
+    if not len(audio):
+        raise ValueError(f"selected audio stream decoded no samples at {start:.1f}s")
+    return audio
+
+
+def _merge_ranges(
+    ranges: Sequence[tuple[float, float]], duration: float
+) -> list[tuple[float, float]]:
+    clamped = sorted(
+        (max(0.0, start), min(duration, end))
+        for start, end in ranges
+        if min(duration, end) > max(0.0, start)
+    )
+    if not clamped:
+        return []
+    merged = [clamped[0]]
+    for start, end in clamped[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def detect_speech_intervals_in_ranges(
     media: Path,
     stream: AudioStream,
+    ranges: Sequence[tuple[float, float]],
     threshold: float = 0.5,
     duration: float | None = None,
     sample_rate: int = 16000,
-    chunk_seconds: float = 1800.0,
-) -> list[SpeechInterval]:
-    """Map speech with bounded-memory chunks using faster-whisper's Silero VAD."""
+) -> tuple[list[SpeechInterval], list[tuple[float, float, object]]]:
+    """Run Silero VAD only on the requested time ranges and return cached PCM."""
     os.environ["ORT_DISABLE_TELEMETRY"] = "1"
     try:
         import numpy as np
@@ -191,48 +248,75 @@ def detect_speech_intervals(
 
     if duration is None:
         duration, _ = audio_streams(media)
-    has_center = any(
-        marker in stream.channel_layout
-        for marker in ("3.0", "4.0", "5.1", "6.1", "7.1")
+    merged = _merge_ranges(ranges, duration)
+    vad_options = VadOptions(
+        threshold=threshold,
+        min_speech_duration_ms=250,
+        min_silence_duration_ms=500,
+        speech_pad_ms=200,
     )
     intervals: list[SpeechInterval] = []
-    offset = 0.0
-    while offset < duration:
-        length = min(chunk_seconds, duration - offset)
-        command = [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-ss", f"{offset:.3f}", "-i", str(media), "-t", f"{length:.3f}",
-            "-map", f"0:a:{stream.ordinal}",
-        ]
-        if has_center:
-            command.extend(["-af", "pan=mono|c0=FC"])
-        else:
-            command.extend(["-ac", "1"])
-        command.extend(
-            ["-ar", str(sample_rate), "-c:a", "pcm_f32le", "-f", "f32le", "-"]
-        )
-        result = _run_media_command(command)
-        audio = np.frombuffer(result.stdout, dtype=np.float32)
-        if not len(audio):
-            raise ValueError(f"selected audio stream decoded no samples at {offset:.1f}s")
+    cached_buffers: list[tuple[float, float, object]] = []
+    for start, end in merged:
+        length = end - start
+        audio = extract_audio_pcm(media, start, length, stream, sample_rate=sample_rate)
         chunks = get_speech_timestamps(
             audio,
-            VadOptions(
-                threshold=threshold,
-                min_speech_duration_ms=250,
-                min_silence_duration_ms=500,
-                speech_pad_ms=200,
-            ),
+            vad_options,
             sampling_rate=sample_rate,
         )
         intervals.extend(
             SpeechInterval(
-                offset + chunk["start"] / sample_rate,
-                offset + chunk["end"] / sample_rate,
+                start + chunk["start"] / sample_rate,
+                start + chunk["end"] / sample_rate,
             )
             for chunk in chunks
         )
+        cached_buffers.append((start, start + len(audio) / sample_rate, audio))
+    return intervals, cached_buffers
+
+
+def slice_cached_audio(
+    cached_buffers: Sequence[tuple[float, float, object]],
+    start: float,
+    end: float,
+    sample_rate: int = 16000,
+):
+    """Return a float32 view if [start, end] is fully covered by a cached buffer."""
+    for buf_start, buf_end, audio in cached_buffers:
+        if buf_start <= start and end <= buf_end + 0.05:
+            first = max(0, int(round((start - buf_start) * sample_rate)))
+            last = min(len(audio), int(round((end - buf_start) * sample_rate)))
+            if last > first:
+                return audio[first:last]
+    return None
+
+
+def detect_speech_intervals(
+    media: Path,
+    stream: AudioStream,
+    threshold: float = 0.5,
+    duration: float | None = None,
+    sample_rate: int = 16000,
+    chunk_seconds: float = 1800.0,
+) -> list[SpeechInterval]:
+    """Map speech with bounded-memory chunks using faster-whisper's Silero VAD."""
+    if duration is None:
+        duration, _ = audio_streams(media)
+    ranges: list[tuple[float, float]] = []
+    offset = 0.0
+    while offset < duration:
+        length = min(chunk_seconds, duration - offset)
+        ranges.append((offset, offset + length))
         offset += length
+    intervals, _ = detect_speech_intervals_in_ranges(
+        media,
+        stream,
+        ranges,
+        threshold=threshold,
+        duration=duration,
+        sample_rate=sample_rate,
+    )
     return intervals
 
 

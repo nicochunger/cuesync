@@ -26,13 +26,19 @@ class FixtureTranscriber:
         self.probe_words = probe_words
         self.calls = 0
 
-    def transcribe(self, audio: Path) -> dict:
-        with wave.open(str(audio), "rb") as extracted:
-            if extracted.getnchannels() != 1:
-                raise AssertionError("CueSync did not extract mono audio")
-            if extracted.getframerate() != 16_000:
-                raise AssertionError("CueSync did not extract 16 kHz audio")
-            if extracted.getnframes() < 16_000:
+    def transcribe(self, audio: Path | object, *, beam_size: int | None = None) -> dict:
+        if isinstance(audio, Path):
+            with wave.open(str(audio), "rb") as extracted:
+                if extracted.getnchannels() != 1:
+                    raise AssertionError("CueSync did not extract mono audio")
+                if extracted.getframerate() != 16_000:
+                    raise AssertionError("CueSync did not extract 16 kHz audio")
+                if extracted.getnframes() < 16_000:
+                    raise AssertionError("CueSync extracted an unexpectedly short probe")
+        else:
+            if getattr(audio, "ndim", 0) != 1:
+                raise AssertionError("CueSync did not extract mono PCM audio")
+            if len(audio) < 16_000:
                 raise AssertionError("CueSync extracted an unexpectedly short probe")
 
         words = self.probe_words[self.calls]
