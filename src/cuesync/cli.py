@@ -365,30 +365,36 @@ def sync_main(
             return cached
         return extract_audio_pcm(args.media, start, end - start, selected_audio)
 
-    with ThreadPoolExecutor(max_workers=1) as extractor:
+    with ThreadPoolExecutor(max_workers=2) as extractor:
         processed_new = 0
         while pending_starts:
             round_starts = pending_starts
             pending_starts = []
-            round_futures = [
-                (
-                    start,
-                    min(duration, start + args.window),
-                    extractor.submit(
-                        load_probe_audio, start, min(duration, start + args.window)
-                    ),
-                )
-                for start in round_starts
+            round_windows = [
+                (start, min(duration, start + args.window)) for start in round_starts
             ]
-            for start, end, audio_future in round_futures:
+            round_futures = [
+                extractor.submit(load_probe_audio, start, end)
+                for start, end in round_windows
+            ]
+            round_audios = [future.result() for future in round_futures]
+            for start, end in round_windows:
                 processed_new += 1
                 print(
                     f"[probe {processed_new}] extracting and transcribing "
                     f"{start:.2f}-{end:.2f}s...",
                     flush=True,
                 )
-                audio = audio_future.result()
-                result = transcriber.transcribe(audio)
+            transcribe_batch = getattr(transcriber, "transcribe_batch", None)
+            if transcribe_batch is not None and len(round_audios) > 1:
+                round_results = transcribe_batch(round_audios)
+            else:
+                round_results = [transcriber.transcribe(audio) for audio in round_audios]
+            retry_candidates: list[tuple[int, float, float, object, Anchor]] = []
+            round_anchors: list[Anchor] = []
+            for idx, ((start, end), audio, result) in enumerate(
+                zip(round_windows, round_audios, round_results)
+            ):
                 transcribed_words = whisper_words(result, start)
                 match = local_align(
                     [word.token for word in transcribed_words],
@@ -409,8 +415,21 @@ def sync_main(
                     args.min_coverage,
                     args.max_offset_mad,
                 )
+                round_anchors.append(anchor)
                 if not anchor.accepted and args.beam_size < 5:
-                    retry_result = transcriber.transcribe(audio, beam_size=5)
+                    retry_candidates.append((idx, start, end, audio, anchor))
+            if retry_candidates:
+                retry_audios = [item[3] for item in retry_candidates]
+                if transcribe_batch is not None and len(retry_audios) > 1:
+                    retry_results = transcribe_batch(retry_audios, beam_size=5)
+                else:
+                    retry_results = [
+                        transcriber.transcribe(audio, beam_size=5)
+                        for audio in retry_audios
+                    ]
+                for (idx, start, end, _, anchor), retry_result in zip(
+                    retry_candidates, retry_results
+                ):
                     retry_words = whisper_words(retry_result, start)
                     retry_match = local_align(
                         [word.token for word in retry_words],
@@ -432,7 +451,8 @@ def sync_main(
                         args.max_offset_mad,
                     )
                     if retry_anchor.accepted or retry_anchor.exact_matches > anchor.exact_matches:
-                        anchor = retry_anchor
+                        round_anchors[idx] = retry_anchor
+            for anchor in round_anchors:
                 anchors.append(anchor)
                 print_anchor(anchor)
 
@@ -458,24 +478,52 @@ def sync_main(
             start_covered, end_covered = edge_cues_are_covered(
                 anchors, len(cues), eligible_cue_indices=eligible_cues
             )
-            if speech_intervals and start_covered and end_covered:
-                proposals = adjust_probes_to_speech(
-                    proposals,
-                    speech_intervals,
-                    duration,
-                    args.window,
-                    search_radius=args.window * 0.25,
-                    preserve_media_edges=True,
-                )
-                proposals = [
-                    start
-                    for start in proposals
-                    if not any(
-                        abs(start - existing) < args.window * 0.35
-                        for existing in [anchor.sample_start for anchor in anchors]
+            if not args.no_vad and proposals and start_covered and end_covered:
+                batch_targets = proposals[: min(6, remaining)]
+                radius = args.window * 0.25
+                limit = max(0.0, duration - args.window)
+                uncovered_ranges = [
+                    (start - radius, start + args.window + radius)
+                    for start in batch_targets
+                    if not (abs(start) < 0.001 or abs(start - limit) < 0.001)
+                    and slice_cached_audio(
+                        cached_vad_audio,
+                        max(0.0, start - radius),
+                        min(duration, start + args.window + radius),
                     )
+                    is None
                 ]
-            pending_starts = proposals[: min(2, remaining)]
+                if uncovered_ranges:
+                    try:
+                        extra_intervals, extra_audio = detect_speech_intervals_in_ranges(
+                            args.media,
+                            selected_audio,
+                            uncovered_ranges,
+                            args.vad_threshold,
+                            duration=duration,
+                        )
+                        speech_intervals.extend(extra_intervals)
+                        cached_vad_audio.extend(extra_audio)
+                    except Exception:
+                        pass
+                if speech_intervals:
+                    proposals = adjust_probes_to_speech(
+                        proposals,
+                        speech_intervals,
+                        duration,
+                        args.window,
+                        search_radius=radius,
+                        preserve_media_edges=True,
+                    )
+                    proposals = [
+                        start
+                        for start in proposals
+                        if not any(
+                            abs(start - existing) < args.window * 0.35
+                            for existing in [anchor.sample_start for anchor in anchors]
+                        )
+                    ]
+            pending_starts = proposals[: min(6, remaining)]
             automatic_probes += len(pending_starts)
             if pending_starts:
                 print(
